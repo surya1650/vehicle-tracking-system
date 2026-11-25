@@ -1,32 +1,37 @@
 import json
 import logging
 import os
-from datetime import date, datetime, timezone
+import re
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from time import perf_counter
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
+from dotenv import dotenv_values
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
-from pydantic import AwareDatetime
+from pydantic import AwareDatetime, StringConstraints, TypeAdapter
 from sqlalchemy import or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from backend.auth import PASSWORDS, issue, signing_key, subject, unauthorized
+from backend.crossings import crossing_report, crossings_for_day, review_crossing, save_crossing
 from backend.database import make_sessions
 from backend.models import Alert, Camera, Event, Gate, Snapshot, User, Vehicle
 from backend.movements import audit, save_event, verify_event
 from backend.queries import camera_out, event_detail, events_out, profile_out, sessions_out, summary, vehicle_route
+from backend.sample_journey import JourneyCamera, journey_details, journey_file
 from backend.schemas import (
-    AlertOut, CameraIn, CameraOut, EventDetail, EventDirection, EventIn, EventOut, Heartbeat,
-    Identifier, Login, ParkingIn, Plate, RegistryCheckIn, SessionOut, ToggleIn, Token,
-    VehicleProfileIn, VehicleProfileOut, VehicleRoute, VerifyIn,
+    AlertOut, CameraIn, CameraOut, CrossingIn, CrossingOut, CrossingReview, DiscoveredCamera,
+    EventDetail, EventDirection, EventIn, EventOut,
+    Heartbeat, Identifier, Login, ParkingIn, Plate, RegistryCheckIn, SessionOut, SourceBinding, ToggleIn, Token,
+    SOURCE_BINDING_PATTERN, VehicleProfileIn, VehicleProfileOut, VehicleRoute, VerifyIn,
 )
 from backend.site_records import save_parking, save_profile
 
@@ -39,6 +44,11 @@ def create_app() -> FastAPI:
     zone = ZoneInfo(os.environ.get("SITE_TIMEZONE", "Asia/Kolkata"))
     evidence = Path(os.environ.get("ANPR_EVIDENCE", "data/snapshots")).resolve()
     live = Path(os.environ.get("ANPR_LIVE", "data/live")).resolve()
+    source_inventory = Path(os.environ.get("ANPR_CAMERA_SOURCES", "data/camera_sources")) / "bindings.json"
+    camera_config = Path(os.environ.get("ANPR_CAMERA_CONFIG", ".env"))
+    sample = Path(os.environ.get("ANPR_SAMPLE_PLAYBACK", "data/supervisely/playback"))
+    journey = Path(os.environ.get("ANPR_JOURNEY_PLAYBACK", "data/replays/gate-monitor-15-vehicle-ocr")).resolve()
+    source_bindings = TypeAdapter(list[SourceBinding])
     dummy_hash = PASSWORDS.hash("unused-verification-timing-placeholder")
     app = FastAPI(title="Vehicle Tracking API", version="1.0", docs_url="/docs")
     bearer = HTTPBearer(auto_error=False)
@@ -121,6 +131,45 @@ def create_app() -> FastAPI:
             select(Camera).order_by(Camera.id).limit(limit).offset(offset)
         )]
 
+    @app.get("/api/v1/cameras/discovery/sources", response_model=list[DiscoveredCamera])
+    def discovered_cameras(db: Db, _user: Admin):
+        bindings = set()
+        try:
+            with camera_config.open(encoding="utf-8-sig") as stream:
+                bindings.update(name for name, value in dotenv_values(stream=stream, interpolate=False).items()
+                                if value and value.strip() and re.fullmatch(SOURCE_BINDING_PATTERN, name))
+        except FileNotFoundError:
+            pass
+        except (OSError, UnicodeError):
+            raise HTTPException(503, "The local camera source settings could not be read.") from None
+        try:
+            bindings.update(source_bindings.validate_json(source_inventory.read_bytes()))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            raise HTTPException(503, "The camera source inventory is unavailable.") from None
+        if not bindings:
+            return []
+        registered = db.execute(select(Camera.id, Camera.source_binding).order_by(Camera.id)).all()
+        by_id = {camera_id for camera_id, _ in registered}
+        by_binding = {binding: camera_id for camera_id, binding in reversed(registered)}
+        discovered = []
+        for binding in sorted(bindings):
+            camera_id = binding.removeprefix("CAMERA_SOURCE_").lower()
+            if camera_id.startswith("_"):
+                camera_id = f"camera-{camera_id}"
+            registered_as = by_binding.get(binding)
+            if registered_as is None and camera_id in by_id:
+                base = camera_id
+                suffix = 2
+                while camera_id in by_id:
+                    camera_id = f"{base}-{suffix}"
+                    suffix += 1
+            discovered.append(DiscoveredCamera(
+                id=camera_id, source_binding=binding, registered_as=registered_as,
+            ))
+        return discovered
+
     @app.get("/api/v1/cameras/{camera_id}", response_model=CameraOut)
     def get_camera(camera_id: Identifier, db: Db, _user: CameraReader):
         camera = db.get(Camera, camera_id)
@@ -175,6 +224,34 @@ def create_app() -> FastAPI:
             raise HTTPException(404, "Camera preview unavailable.")
         return JSONResponse(json.loads(path.read_text(encoding="utf-8")),
                             headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/samples/highway")
+    def highway_sample(_user: Reader):
+        manifest = sample / "highway.json"
+        if not manifest.is_file() or not (sample / "supervisely-highway.mp4").is_file():
+            raise HTTPException(404, "The Supervisely sample has not been imported on this host.")
+        return FileResponse(manifest, media_type="application/json")
+
+    @app.get("/api/v1/samples/highway/video")
+    def highway_sample_video():
+        video = sample / "supervisely-highway.mp4"
+        if not video.is_file():
+            raise HTTPException(404, "The Supervisely sample video is unavailable.")
+        return FileResponse(video, media_type="video/mp4")
+
+    @app.get("/api/v1/samples/journey")
+    def sample_journey(_user: Reader):
+        return journey_details(journey)
+
+    @app.get("/api/v1/samples/journey/{camera_id}/video/{version}")
+    def sample_journey_video(camera_id: JourneyCamera, version: Literal["input", "annotated"]):
+        return FileResponse(journey_file(journey, camera_id, f"{version}.mp4"), media_type="video/mp4")
+
+    @app.get("/api/v1/samples/journey/{camera_id}/plates/{vehicle_id}")
+    def sample_journey_plate(camera_id: JourneyCamera,
+                             vehicle_id: Annotated[str, StringConstraints(pattern=r"^SIM-[0-9]{3}$")], _user: Reader):
+        filename = f"{camera_id}-{vehicle_id}.png"
+        return FileResponse(journey_file(journey, "plate-crops", filename), media_type="image/png")
 
     @app.post("/api/v1/events", response_model=EventOut, status_code=201)
     def post_event(body: EventIn, db: Db, actor: Writer, response: Response):
@@ -292,7 +369,35 @@ def create_app() -> FastAPI:
 
     @app.get("/api/v1/dashboard/summary")
     def overview(db: Db, _user: Reader, day: date | None = None):
-        return summary(db, day or datetime.now(zone).date(), zone)
+        report_day = day or datetime.now(zone).date()
+        if report_day < date.min + timedelta(days=6) or report_day == date.max:
+            raise HTTPException(422, "Choose a date with a complete seven-day reporting window.")
+        return summary(db, report_day, zone)
+
+    @app.post("/api/v1/crossings", response_model=CrossingOut, status_code=201)
+    def post_crossing(body: CrossingIn, db: Db, _user: Writer, response: Response):
+        crossing, created, recognized = save_crossing(db, body)
+        db.commit()
+        if not created:
+            response.status_code = 200
+        return CrossingOut.model_validate(crossing).model_copy(update={"recognition_event": recognized})
+
+    @app.get("/api/v1/crossings/report")
+    def gate_counts(db: Db, _user: Reader, day: date | None = None, gate: Identifier | None = None):
+        return crossing_report(db, day or datetime.now(zone).date(), zone, gate)
+
+    @app.get("/api/v1/crossings", response_model=list[CrossingOut])
+    def gate_crossings(db: Db, _user: Reader, day: date | None = None, gate: Identifier | None = None,
+                       direction: Literal["IN", "OUT"] | None = None,
+                       vehicle_type: Literal["car", "motorcycle", "bus", "truck", "unknown"] | None = None,
+                       include_excluded: bool = False, limit: Limit = 50, offset: Offset = 0):
+        return crossings_for_day(db, day or datetime.now(zone).date(), zone, gate, direction,
+                                 vehicle_type, include_excluded, limit, offset)
+
+    @app.put("/api/v1/crossings/{event_id}/review", status_code=204)
+    def review_gate_crossing(event_id: UUID, body: CrossingReview, db: Db, actor: Operator):
+        review_crossing(db, event_id, body, actor.username)
+        db.commit()
 
     @app.get("/api/v1/alerts", response_model=list[AlertOut])
     def alerts(db: Db, _user: Reader, limit: Limit = 50, offset: Offset = 0):

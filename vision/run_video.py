@@ -18,6 +18,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 import cv2
 from dotenv import dotenv_values
 
+from vision.crossing_outbox import CrossingOutbox
 from vision.live_preview import LivePreview
 from vision.logging_config import configure_logging
 from vision.playback import PlaybackWindow
@@ -135,6 +136,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     wire.add_argument("--wire-max-gap", type=positive_float, default=setting("TRIPWIRE_MAX_GAP", "1"))
     wire.add_argument("--recording-id", type=UUID, default=setting("RECORDING_ID"))
     wire.add_argument("--crossings-jsonl", type=Path)
+    wire.add_argument("--crossing-outbox", type=Path, help="Queue gate crossings for API delivery")
+    wire.add_argument("--crossing-gate", help="Gate ID for the physical crossing outbox")
 
     anpr = parser.add_argument_group("plate recognition")
     anpr.add_argument("--anpr", action="store_true")
@@ -182,6 +185,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         parser.error("A tripwire requires --track; --crossings-jsonl also requires a tripwire.")
     if args.tripwire_mode not in ("AUTO", "ENTRY", "EXIT", "TRACKING") or args.entry_side not in ("positive", "negative"):
         parser.error("Invalid tripwire mode or entry side.")
+    if args.crossing_outbox and (not args.tripwire or args.tripwire_mode == "TRACKING" or not args.live_camera
+                                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", args.crossing_gate or "")
+                                 or (args.video and not args.start_time)):
+        parser.error("Crossing delivery requires a gate tripwire, --live-camera, --crossing-gate, and a timestamped source.")
     if args.anpr and not args.tripwire:
         parser.error("--anpr requires a tripwire.")
     if args.ocr_retries < 0 or args.ocr_agreement > args.ocr_max_candidates:
@@ -264,6 +271,8 @@ def run(args: argparse.Namespace) -> dict[str, object]:
 
         wire = None
         crossing_file = None
+        crossing_outbox = (CrossingOutbox(args.crossing_outbox, args.live_camera, args.crossing_gate)
+                           if args.crossing_outbox else None)
         crossing_count = 0
         if args.tripwire:
             config = TripwireConfig.from_coordinates(
@@ -351,6 +360,9 @@ def run(args: argparse.Namespace) -> dict[str, object]:
                     active_tracks = sum(vehicle.track_id is not None for vehicle in vehicles)
                     if wire is not None:
                         crossings = wire.process(frame, vehicles)
+                        if crossing_outbox is not None:
+                            for crossing in crossings:
+                                crossing_outbox.record(crossing, tracker.history.tracks[crossing.track_id])
                         if recognition is not None:
                             recognition.process(frame, vehicles, crossings)
                         for crossing in crossings:

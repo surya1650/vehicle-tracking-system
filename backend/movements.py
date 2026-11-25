@@ -9,8 +9,11 @@ from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from backend.models import Alert, AuditLog, Camera, Detection, Event, Observation, Snapshot, Vehicle, VehicleSession
-from backend.schemas import EventIn, ToggleIn, VerifyIn
+from backend.models import Alert, AuditLog, Camera, Detection, Event, GateCrossing, Observation, Snapshot, Vehicle, VehicleSession
+from backend.schemas import CrossingIn, EventIn, ToggleIn, VerifyIn
+
+
+CROSSING_IDENTITY_FIELDS = ("camera_id", "gate_id", "direction", "timestamp", "track_id")
 
 
 def lock(db: Session, keys: list[str]) -> None:
@@ -20,6 +23,14 @@ def lock(db: Session, keys: list[str]) -> None:
 
 def audit(db: Session, actor: str, action: str, **details) -> None:
     db.add(AuditLog(actor=actor, action=action, details=details))
+
+
+def check_crossing_identity(existing: Event | GateCrossing, incoming: CrossingIn | EventIn) -> None:
+    fields = CROSSING_IDENTITY_FIELDS
+    if existing.frame_number is not None and incoming.frame_number is not None:
+        fields += ("frame_number",)
+    if any(getattr(existing, field) != getattr(incoming, field) for field in fields):
+        raise HTTPException(409, "Event UUID already belongs to a different movement.")
 
 
 def ensure_vehicle(db: Session, plate: str, category: str | None) -> None:
@@ -100,6 +111,9 @@ def save_event(db: Session, source: EventIn | ToggleIn, actor: str) -> tuple[Eve
                        verification_status="AUTO")
     else:
         data = source
+    existing_crossing = db.get(GateCrossing, data.event_uuid)
+    if existing_crossing is not None:
+        check_crossing_identity(existing_crossing, data)
     values = data.model_dump(exclude={"observations", "detections", "snapshot_path", "plate_crop_path"})
     event = Event(**values, submission_hash=digest, registration_number=plate)
     db.add(event)
@@ -124,6 +138,12 @@ def save_event(db: Session, source: EventIn | ToggleIn, actor: str) -> tuple[Eve
     for kind, path in (("vehicle", data.snapshot_path), ("plate", data.plate_crop_path)):
         if path:
             db.add(Snapshot(event_uuid=event.event_uuid, kind=kind, path=path))
+    if existing_crossing is None and not sighting and data.track_id is not None:
+        # Workers from before the separate counting outbox still preserve physical crossings.
+        crossing = {key: values[key] for key in (
+            "event_uuid", "camera_id", "gate_id", "timestamp", "direction", "track_id", "frame_number", "vehicle_type",
+        )}
+        db.execute(insert(GateCrossing).values(**crossing).on_conflict_do_nothing(index_elements=[GateCrossing.event_uuid]))
     if plate and not sighting:
         rebuild_sessions(db, plate)
     audit(db, actor, "event_submitted", event_uuid=str(event.event_uuid))

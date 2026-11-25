@@ -5,6 +5,8 @@ from uuid import UUID
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 Identifier = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")]
+SOURCE_BINDING_PATTERN = r"^CAMERA_SOURCE_[A-Z0-9_]{1,49}$"
+SourceBinding = Annotated[str, StringConstraints(pattern=SOURCE_BINDING_PATTERN)]
 Plate = Annotated[str, StringConstraints(pattern=r"^[A-Z0-9]{1,24}$")]
 Confidence = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 VehicleType = Literal["car", "truck", "bus", "motorcycle"]
@@ -46,18 +48,49 @@ class DetectionIn(Input):
     quality: Finite
 
 
-class MovementIn(Input):
+class CameraEventIn(Input):
     event_uuid: UUID
-    plate_number: Plate | None = None
     timestamp: AwareDatetime
     camera_id: Identifier
     gate_id: Identifier
-    vehicle_type: VehicleType | None = None
 
     @model_validator(mode="after")
     def canonical_timestamp(self):
         self.timestamp = self.timestamp.astimezone(timezone.utc)
         return self
+
+
+class MovementIn(CameraEventIn):
+    plate_number: Plate | None = None
+    vehicle_type: VehicleType | None = None
+
+
+class CrossingIn(CameraEventIn):
+    direction: Literal["IN", "OUT"]
+    track_id: FrameNumber
+    frame_number: FrameNumber
+    vehicle_type: VehicleType | None = None
+    class_confidence: Confidence | None = None
+
+
+class CrossingReview(Input):
+    excluded: bool
+    notes: Name120
+
+
+class CrossingOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    event_uuid: UUID
+    timestamp: datetime
+    camera_id: str
+    gate_id: str
+    direction: Literal["IN", "OUT"]
+    track_id: int
+    frame_number: int | None
+    vehicle_type: VehicleType | None
+    class_confidence: float | None
+    excluded: bool
+    recognition_event: bool = False
 
 
 class EventIn(MovementIn):
@@ -103,7 +136,7 @@ class CameraIn(Input):
     area: Name120 | None = None
     direction: Literal["AUTO", "ENTRY", "EXIT", "TRACKING"] = "AUTO"
     entry_side: Literal["positive", "negative"] = "positive"
-    source_binding: Annotated[str, StringConstraints(pattern=r"^CAMERA_SOURCE_[A-Z0-9_]{1,49}$")] | None = None
+    source_binding: SourceBinding | None = None
     width: Annotated[int, Field(gt=0, le=16384)] | None = None
     height: Annotated[int, Field(gt=0, le=16384)] | None = None
     tripwire: tuple[Finite, Finite, Finite, Finite] | None = None
@@ -253,6 +286,12 @@ class CameraOut(CameraIn):
     model_config = ConfigDict(from_attributes=True)
     status: str
     last_seen: datetime | None
+
+
+class DiscoveredCamera(BaseModel):
+    id: Identifier
+    source_binding: SourceBinding
+    registered_as: Identifier | None = None
 
 
 class SessionOut(BaseModel):

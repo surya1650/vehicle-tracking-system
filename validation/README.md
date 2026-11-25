@@ -158,6 +158,28 @@ A PostgreSQL backup and restore drill also completed. The restored database matc
 
 The public recordings establish a repeatable starting point for camera qualification. A useful next addition is a per-camera benchmark with agreed thresholds for missed crossings, incorrect plate attribution, and operator review load. Use its results to decide whether to adjust the camera angle, change detector settings, or use a model trained on overhead traffic.
 
+## Staged gate and parking clips
+
+`python -m validation.site_replay --output data/replays/site-test` builds four local test clips. Use the Python tracking environment from the project setup and an FFmpeg executable with `libx264`. Set `--ffmpeg` if the executable is outside your path.
+
+Each clip folder contains a clean `input.mp4`, an `annotated.mp4`, detector boxes and IDs in `tracks.jsonl`, and expected and detected gate events in `events.json`. The manifest includes the staged start times, source-pixel tripwires, and manually marked outdoor parking bays. The garage clip tests tracking from a moving camera. Camera-local track IDs apply within each clip.
+
+To test **Gate counts**, configure an isolated test gate and set each gate worker's source to its clean input. Use the manifest's line, positive entry side, and start time with `--counts-only`. Compare the report with the expected events for the replay date. The parking clips provide tracking and bay examples for inspection.
+
+The sources are the [Ultralytics ANPR sample](https://github.com/ultralytics/assets/releases/download/v0.0.0/anpr-demo-video.mp4), [Intel mixed-traffic sample](https://github.com/intel-iot-devkit/sample-videos/tree/57978890822836f2b4743852f04f62fc511757e4), [Hamza Awan's outdoor lot](https://www.pexels.com/video/aerial-view-of-busy-parking-lot-with-moving-vehicles-40242636/), and [Kindel Media's garage clip](https://www.pexels.com/video/time-lapse-footage-of-parked-vehicles-8996215/). The Intel sample is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), and the parking clips are under the [Pexels license](https://www.pexels.com/license/).
+
+## Synchronized 15-vehicle test
+
+`python -m validation.site_journey --output data/replays/site-journey` builds a five-minute entry feed, a five-minute exit feed, and five 20-second parking feeds. The generator uses the [prepared Supervisely highway sample](https://ecosystem.supervisely.com/projects/static-camera-vehicle-tracking-sample), the pinned Intel traffic footage, and FFmpeg with `libx264`. Pass `--ffmpeg` to select a binary, and `--day` to change the simulated date.
+
+Each folder includes `input.mp4` for inference, `annotated.mp4` with simulation IDs, and timestamped ground-truth boxes in `labels.jsonl`. `expected-events.csv` describes 15 entries, 10 exits by the same vehicles, and five arrivals in different bays. The videos are simulations composed from photo cutouts. Use office footage separately for field acceptance.
+
+Score the clean feeds with `python -m validation.score_site_journey data/replays/site-journey --interval 4`. It matches gate events by direction and time, and compares detector boxes with the parked vehicle labels by overlap. The scripted IDs identify ground truth across cameras. The detector emits camera-local track IDs.
+
+For OCR, generate a second pack with `python -m validation.site_journey --output data/replays/site-journey-ocr --plate-assets data/replays/site-journey/assets`. This produces Full HD clean videos with unique fictional plates, annotates the plate rectangles, and adds `expected-plates.csv`. Use `python -m validation.score_journey_plates data/replays/site-journey-ocr --ocr-python .venv-ocr/Scripts/python.exe` to test plate detection and text recognition on labeled vehicle crops. For a full worker replay, use the Full HD tripwire coordinates and timestamp from the new manifest and run with plate recognition enabled.
+
+The local Compose portal reads the OCR pack from `data/replays/gate-monitor-15-vehicle-ocr`. Open **Sample replay → 15-vehicle OCR test** to switch between clean and annotated video, jump to events and OCR sample frames, and follow a simulated vehicle across views. This page displays the labeled timeline and recorded test results from the pack.
+
 ## Three-camera replay
 
 The replay uses three crops of the same silver car from the public Ultralytics demo. Each clip displays its staged camera label. The route, camera positions, and recording times are simulated. Use the Intel CC BY 4.0 recordings for separate tests with real traffic. [Ultralytics source MP4](https://github.com/ultralytics/assets/releases/download/v0.0.0/anpr-demo-video.mp4) · [Intel source videos](https://github.com/intel-iot-devkit/sample-videos/tree/57978890822836f2b4743852f04f62fc511757e4)

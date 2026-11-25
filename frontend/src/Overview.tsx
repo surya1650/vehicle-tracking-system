@@ -3,7 +3,7 @@ import { useState } from "react";
 import { number, useResource, type Alert, type EventRow, type MovementPoint, type Summary } from "./api";
 import { Empty, ErrorNote, EventTable } from "./components";
 
-function MovementChart({ points, daily }: { points: MovementPoint[]; daily: boolean }) {
+export function MovementChart({ points, daily }: { points: MovementPoint[]; daily: boolean }) {
   const max = Math.max(1, ...points.flatMap(point => [point.entries, point.exits]));
   return <div className="chart" role="img" aria-label={daily ? "Daily entries and exits" : "Hourly entries and exits"}>
     <div className="chart-scale"><span>{max}</span><span>{max / 2}</span><span>0</span></div>
@@ -37,7 +37,7 @@ export function Overview({ token, revision, refresh, selectEvent }: {
   const alerts = useResource<Alert[]>("/alerts?limit=3", token, 15000, revision);
   const sum = Object.values(data?.categories || {}).reduce((a, b) => a + b, 0);
   return <>
-    <div className="page-heading"><div><h1>Overview</h1><p>Vehicle movements and camera activity across your gates.</p></div>
+    <div className="page-heading"><div><h1>Overview</h1><p>Plate-verified movements, vehicle visits, and camera activity.</p></div>
       <button className="button secondary" onClick={refresh}><RefreshCw size={15} /> Refresh</button></div>
     {error && <ErrorNote message={error} />}
     <div className="stat-grid">{stats.map(([field, label, Icon, tone]) => <div className="card stat" key={field}>

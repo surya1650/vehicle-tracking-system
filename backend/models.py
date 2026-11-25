@@ -79,6 +79,26 @@ class Event(Base):
     submission_hash: Mapped[str] = mapped_column(String(64))
 
 
+class GateCrossing(Base):
+    __tablename__ = "gate_crossings"
+    __table_args__ = (
+        CheckConstraint("direction IN ('IN', 'OUT')", name="gate_crossing_direction"),
+        Index("ix_gate_crossings_gate_time", "gate_id", "timestamp"),
+    )
+
+    event_uuid: Mapped[UUID] = mapped_column(primary_key=True)
+    camera_id: Mapped[str] = mapped_column(ForeignKey("cameras.id"))
+    gate_id: Mapped[str] = mapped_column(ForeignKey("gates.id"))
+    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    direction: Mapped[str] = mapped_column(String(3))
+    track_id: Mapped[int]
+    frame_number: Mapped[int | None]
+    vehicle_type: Mapped[str | None] = mapped_column(String(20))
+    class_confidence: Mapped[float | None]
+    detector_recorded: Mapped[bool] = mapped_column(server_default=text("false"))
+    excluded: Mapped[bool] = mapped_column(server_default=text("false"))
+
+
 class VehicleSession(Base):
     __tablename__ = "vehicle_sessions"
     __table_args__ = (

@@ -22,7 +22,12 @@ def api(monkeypatch, tmp_path):
 
     monkeypatch.setenv("DATABASE_URL", URL)
     monkeypatch.setenv("API_SIGNING_KEY", token_hex(32))
+    monkeypatch.setenv("SITE_TIMEZONE", "Asia/Kolkata")
     monkeypatch.setenv("ANPR_EVIDENCE", str(tmp_path))
+    monkeypatch.setenv("ANPR_CAMERA_SOURCES", str(tmp_path / "sources"))
+    monkeypatch.setenv("ANPR_CAMERA_CONFIG", str(tmp_path / "camera-sources.env"))
+    monkeypatch.setenv("ANPR_SAMPLE_PLAYBACK", str(tmp_path / "sample"))
+    monkeypatch.setenv("ANPR_JOURNEY_PLAYBACK", str(tmp_path / "journey"))
     marker = token_hex(5)
     credentials = {"username": f"admin_{marker}", "password": token_hex(16)}
     viewer_credentials = {"username": f"viewer_{marker}", "password": token_hex(16)}
@@ -60,6 +65,170 @@ def event(camera, plate=None, direction="IN", seconds=0, status="AUTO", **kwargs
     }
 
 
+def test_discovered_source_ids_are_admin_only_and_omit_credentials(api, monkeypatch):
+    from vision.camera import publish_sources
+
+    client, headers, camera, path = api
+    url = "/api/v1/cameras/discovery/sources"
+    assert client.get(url, headers=headers["admin"]).json() == []
+    binding = f"CAMERA_SOURCE_{camera['id'].upper()}"
+    secret = "rtsp://worker:private-password@camera.test/live"
+    monkeypatch.setenv(binding, secret)
+    publish_sources(path / "sources")
+    inventory = path / "sources" / "bindings.json"
+    assert secret not in inventory.read_text(encoding="utf-8")
+    if os.name != "nt":
+        assert inventory.stat().st_mode & 0o004
+    assert client.get(url, headers=headers["viewer"]).status_code == 403
+    response = client.get(url, headers=headers["admin"])
+    assert response.status_code == 200
+    candidate = next(item for item in response.json() if item["source_binding"] == binding)
+    assert candidate == {"id": camera["id"] + "-2", "source_binding": binding, "registered_as": None}
+
+    config = dict(camera, source_binding=binding)
+    assert client.put(f"/api/v1/cameras/{camera['id']}", json=config, headers=headers["admin"]).status_code == 200
+    response = client.get(url, headers=headers["admin"])
+    candidate = next(item for item in response.json() if item["source_binding"] == binding)
+    assert candidate["registered_as"] == camera["id"]
+
+
+def test_portal_discovery_reads_current_local_source_settings(api):
+    client, headers, _, path = api
+    url = "/api/v1/cameras/discovery/sources"
+    config = path / "camera-sources.env"
+    config.write_text('CAMERA_SOURCE_LOADING_TEST="rtsp://user:private@camera.test/path"\n'
+                      'CAMERA_SOURCE_DISABLED_TEST=" "\nPRIVATE_TOKEN=private\n', encoding="utf-8-sig")
+    response = client.get(url, headers=headers["admin"])
+    assert response.status_code == 200
+    assert response.json() == [{"id": "loading_test", "source_binding": "CAMERA_SOURCE_LOADING_TEST",
+                                "registered_as": None}]
+
+    config.write_text('CAMERA_SOURCE_CHANGED_TEST=rtsp://user:private@camera.test/path\n', encoding="utf-8")
+    response = client.get(url, headers=headers["admin"])
+    assert response.status_code == 200
+    assert response.json() == [{"id": "changed_test", "source_binding": "CAMERA_SOURCE_CHANGED_TEST",
+                                "registered_as": None}]
+
+
+def test_highway_sample_serves_metadata_and_video_ranges(api):
+    client, headers, _, path = api
+    base = "/api/v1/samples/highway"
+    assert client.get(base, headers=headers["viewer"]).status_code == 404
+    sample = path / "sample"
+    sample.mkdir()
+    (sample / "highway.json").write_text('{"camera_id":"supervisely-highway"}', encoding="utf-8")
+    (sample / "supervisely-highway.mp4").write_bytes(b"0123456789")
+    assert client.get(base).status_code == 401
+    assert client.get(base, headers=headers["viewer"]).json() == {"camera_id": "supervisely-highway"}
+    clip = client.get(base + "/video", headers={"Range": "bytes=2-4"})
+    assert clip.status_code == 206 and clip.content == b"234"
+
+
+def test_journey_sample_serves_events_seekable_video_and_protected_plate(api):
+    import json
+
+    client, headers, _, path = api
+    viewer = headers["viewer"]
+    url = "/api/v1/samples/journey"
+    assert client.get(url, headers=viewer).status_code == 404
+    root = path / "journey"
+    entry = root / "entry-gate"
+    entry.mkdir(parents=True)
+    manifest = {"report_date": "2026-11-24", "timezone": "Asia/Kolkata", "fps": 10, "entries": 1,
+                "exits": 0, "parked_at_end": [], "cameras": [
+                    {"camera_id": "entry-gate", "start_time": "2026-11-24T09:00:00+05:30", "duration_seconds": 300}
+                ]}
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (root / "expected-events.csv").write_text(
+        "timestamp,camera_id,event,vehicle_id,frame,bay,registration\n"
+        "2026-11-24T09:00:09+05:30,entry-gate,IN,SIM-001,90,,XX12AB1201\n", encoding="utf-8",
+    )
+    assert client.get(url).status_code == 401
+    data = client.get(url, headers=viewer).json()
+    assert data["events"][0]["frame"] == 90 and data["ocr"] is None
+    (root / "ocr-accuracy.json").write_text('{"exact_frames": 1}', encoding="utf-8")
+    assert client.get(url, headers=viewer).json()["ocr"]["exact_frames"] == 1
+    (entry / "input.mp4").write_bytes(b"0123456789")
+    result = client.get(url + "/entry-gate/video/input", headers={"Range": "bytes=2-4"})
+    assert result.status_code == 206 and result.content == b"234"
+    assert client.get(url + "/entry-gate/video/annotated").status_code == 404
+    assert client.get(url + "/entry-gate/video/manifest.json").status_code == 422
+    assert client.get(url + "/unlisted/video/input").status_code == 422
+    crops = root / "plate-crops"
+    crops.mkdir()
+    (crops / "entry-gate-SIM-001.png").write_bytes(b"sample-plate")
+    plate = url + "/entry-gate/plates/SIM-001"
+    assert client.get(plate).status_code == 401
+    assert client.get(plate, headers=viewer).content == b"sample-plate"
+
+
+def test_gate_counts_independent_of_plates_and_reviewable(api):
+    client, headers, camera, _ = api
+    admin, viewer = headers["admin"], headers["viewer"]
+    start = "2026-03-11T18:30:00Z"  # Midnight on 12 March in the configured site timezone.
+    spec = dict(camera_id=camera["id"], gate_id=camera["gate_id"], direction="IN", timestamp=start,
+                track_id=7, frame_number=53, vehicle_type="car", class_confidence=0.9)
+    entry = dict(spec, event_uuid=str(uuid4()))
+    exit_event = dict(spec, event_uuid=str(uuid4()), direction="OUT", vehicle_type=None, class_confidence=None)
+    previous_day = dict(spec, event_uuid=str(uuid4()), timestamp="2026-03-11T18:29:59.999999Z")
+    url = "/api/v1/crossings"
+    params = {"day": "2026-03-12", "gate": camera["gate_id"]}
+    assert client.post(url, json=entry, headers=viewer).status_code == 403
+    for item in (entry, exit_event, previous_day):
+        result = client.post(url, json=item, headers=admin)
+        assert result.status_code == 201, result.text
+    retry = dict(entry, timestamp="2026-03-12T00:00:00+05:30")
+    assert client.post(url, json=retry, headers=admin).status_code == 200
+    assert client.post(url, json=dict(entry, direction="OUT"), headers=admin).status_code == 409
+    assert client.post(url, json=dict(entry, event_uuid=str(uuid4()), gate_id="wrong"), headers=admin).status_code == 422
+
+    report = client.get(url + "/report", params=params, headers=viewer)
+    assert report.status_code == 200, report.text
+    data = report.json()
+    assert (data["entries"], data["exits"]) == (1, 1)
+    assert data["hourly"][0] == {"label": "00:00", "entries": 1, "exits": 1}
+    categories = {row["vehicle_type"]: (row["entries"], row["exits"]) for row in data["categories"]}
+    assert categories["car"] == (1, 0) and categories["unknown"] == (0, 1)
+    other = client.get(url + "/report", params=dict(params, gate="unknown"), headers=viewer).json()
+    assert (other["entries"], other["exits"]) == (0, 0)
+    rows = client.get(url, params=dict(params, direction="OUT", vehicle_type="unknown"), headers=viewer).json()
+    assert [row["event_uuid"] for row in rows] == [exit_event["event_uuid"]]
+    assert rows[0]["recognition_event"] is False
+
+    pending = event(camera, None, status="PENDING", event_uuid=entry["event_uuid"], timestamp=start,
+                    track_id=entry["track_id"], frame_number=entry["frame_number"], vehicle_type="truck")
+    assert client.post("/api/v1/events", json=dict(pending, direction="OUT"), headers=admin).status_code == 409
+    assert client.post("/api/v1/events", json=pending, headers=admin).status_code == 201
+    assert client.post(url, json=entry, headers=admin).json()["recognition_event"] is True
+    rows = client.get(url, params=dict(params, direction="IN"), headers=viewer).json()
+    assert len(rows) == 1 and rows[0]["vehicle_type"] == "car" and rows[0]["recognition_event"]
+
+    review = f"{url}/{entry['event_uuid']}/review"
+    body = {"excluded": True, "notes": "Test false detection"}
+    assert client.put(review, json=body, headers=viewer).status_code == 403
+    assert client.put(review, json=body, headers=admin).status_code == 204
+    assert client.post(url, json=entry, headers=admin).json()["excluded"] is True
+    assert client.get(url + "/report", params=params, headers=viewer).json()["entries"] == 0
+    rows = client.get(url, params=dict(params, direction="IN", include_excluded=True), headers=viewer).json()
+    assert len(rows) == 1 and rows[0]["excluded"]
+    assert client.put(review, json={"excluded": False, "notes": "Crossing confirmed"}, headers=admin).status_code == 204
+    assert client.get(url + "/report", params=params, headers=viewer).json()["entries"] == 1
+
+
+def test_legacy_recognition_crossing_can_be_enriched(api):
+    client, headers, camera, _ = api
+    auth = headers["admin"]
+    old = event(camera, None, status="PENDING", track_id=7, frame_number=4, vehicle_type="truck")
+    assert client.post("/api/v1/events", json=old, headers=auth).status_code == 201
+    crossing = {key: old[key] for key in ("event_uuid", "camera_id", "gate_id", "direction", "timestamp", "track_id", "frame_number")}
+    assert client.post("/api/v1/crossings", json=dict(crossing, track_id=8), headers=auth).status_code == 409
+    response = client.post("/api/v1/crossings", json=dict(crossing, vehicle_type="car", class_confidence=0.81), headers=auth)
+    assert response.status_code == 200, response.text
+    assert response.json()["class_confidence"] == 0.81
+    rows = client.get("/api/v1/crossings", params={"gate": camera["gate_id"], "day": "2026-03-12"}, headers=auth).json()
+    assert len(rows) == 1 and rows[0]["vehicle_type"] == "car" and rows[0]["recognition_event"]
+
+
 def test_entry_exit_reentry_and_exceptions(api):
     client, headers, camera, _ = api
     auth = headers["admin"]
@@ -78,6 +247,25 @@ def test_entry_exit_reentry_and_exceptions(api):
     assert {row["kind"] for row in alerts if row["registration_number"] == plate} == {
         "UNMATCHED_EXIT", "DUPLICATE_ENTRY",
     }
+
+
+def test_vehicle_route_uses_ledger_order_for_matching_timestamps(api):
+    client, headers, camera, _ = api
+    auth = headers["admin"]
+    plate = "AP" + token_hex(6).upper()
+    exit_id, entry_id = sorted(str(uuid4()) for _ in range(2))
+    exit_event = event(camera, plate, "OUT", event_uuid=exit_id)
+    entry = event(camera, plate, event_uuid=entry_id)
+    for payload in (entry, exit_event):
+        response = client.post("/api/v1/events", json=payload, headers=auth)
+        assert response.status_code == 201, response.text
+
+    response = client.get(f"/api/v1/vehicles/{plate}/route", headers=auth)
+    assert response.status_code == 200, response.text
+    route = response.json()
+    assert route["visit_status"] == "INSIDE"
+    assert route["entry_event_id"] == entry_id
+    assert [row["event_uuid"] for row in route["history"]] == [entry_id, exit_id]
 
 
 def test_vehicle_route_cameras_and_late_verified_sighting(api):
@@ -353,6 +541,8 @@ def test_summary_and_history_filters(api):
     assert result.status_code == 200, result.text
     assert result.json()["entries"] >= 1
     assert len(result.json()["hourly"]) == 24 and len(result.json()["daily"]) == 7
+    for day in ("0001-01-01", "9999-12-31"):
+        assert client.get("/api/v1/dashboard/summary", params={"day": day}, headers=auth).status_code == 422
 
 
 def test_retention_keeps_the_event_ledger(api, monkeypatch):

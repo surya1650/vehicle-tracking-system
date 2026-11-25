@@ -1,17 +1,21 @@
-import { ArrowRight, Camera, CarFront, ClipboardCheck, History as HistoryIcon, LayoutDashboard, LogOut, ParkingSquare, Route, Settings } from "lucide-react";
+import { ArrowRight, Camera, CarFront, ChartColumn, ClipboardCheck, History as HistoryIcon, LayoutDashboard, LogOut, ParkingSquare, Route, Settings, Video } from "lucide-react";
 import { createRoot } from "react-dom/client";
 import { useEffect, useState, type FormEvent } from "react";
 import { request, type Credential } from "./api";
 import { Cameras, Live } from "./Cameras";
 import { ErrorNote } from "./components";
+import { GateCounts } from "./GateCounts";
 import { EventPanel, History, Inside } from "./Movements";
 import { Overview } from "./Overview";
+import { SampleReplay } from "./SampleReplay";
 import { VehicleTracking } from "./VehicleTracking";
 import "./styles.css";
 
 const navigation = [
   { key: "overview", label: "Overview", icon: LayoutDashboard },
+  { key: "counts", label: "Gate counts", icon: ChartColumn },
   { key: "live", label: "Live monitoring", icon: Camera },
+  { key: "sample", label: "Sample replay", icon: Video },
   { key: "tracking", label: "Vehicle tracking", icon: Route },
   { key: "inside", label: "Vehicles inside", icon: ParkingSquare },
   { key: "history", label: "Movement history", icon: HistoryIcon },
@@ -81,6 +85,7 @@ function App() {
     setCredential(session);
   }} />;
   const token = credential.access_token;
+  const operator = ["OPERATOR", "ADMIN"].includes(credential.role);
   const refresh = () => setRevision(value => value + 1);
   return <div className="shell">
     <aside className="sidebar"><Logo /><nav aria-label="Main navigation">
@@ -98,7 +103,9 @@ function App() {
     </header>
       <main className="content">
         {page === "overview" && <Overview token={token} revision={revision} refresh={refresh} selectEvent={setEvent} />}
+        {page === "counts" && <GateCounts token={token} revision={revision} refresh={refresh} operator={operator} selectEvent={setEvent} />}
         {page === "live" && <Live token={token} selectEvent={setEvent} initialCamera={liveCamera} />}
+        {page === "sample" && <SampleReplay token={token} />}
         {page === "tracking" && <VehicleTracking token={token} role={credential.role} revision={revision} selectEvent={setEvent} openCamera={id => {
           setLiveCamera(id);
           setPage("live");
@@ -109,7 +116,7 @@ function App() {
         {page === "cameras" && <Cameras token={token} admin={credential.role === "ADMIN"} revision={revision} refresh={refresh} />}
       </main>
     </div>
-    {event && <EventPanel key={event} id={event} token={token} operator={["OPERATOR", "ADMIN"].includes(credential.role)}
+    {event && <EventPanel key={event} id={event} token={token} operator={operator}
       close={() => setEvent(null)} onSaved={refresh} />}
   </div>;
 }

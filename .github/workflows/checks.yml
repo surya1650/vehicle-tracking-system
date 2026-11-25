@@ -61,7 +61,7 @@ jobs:
           python-version: "3.11"
       - name: Install Python dependencies
         run: |
-          python -m pip install -r requirements-tracking.txt -r requirements-dev.txt
+          python -m pip install -r requirements-tracking.txt -r requirements-api.txt -r requirements-dev.txt
           python -m venv .venv-ocr
           .venv-ocr/Scripts/python.exe -m pip install -r requirements-ocr.txt
       - run: python validation/fetch_assets.py

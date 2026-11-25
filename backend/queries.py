@@ -65,7 +65,7 @@ def vehicle_route(db: Session, vehicle: Vehicle, limit: int, now: datetime,
         select(VehicleSession.id)
         .where(VehicleSession.registration_number == plate)
         .order_by(func.coalesce(VehicleSession.entry_time, VehicleSession.exit_time).desc(),
-                  VehicleSession.id).limit(1).correlate(None).scalar_subquery()
+                  VehicleSession.id.desc()).limit(1).correlate(None).scalar_subquery()
     )
     rows = db.execute(
         select(Event, Camera.name, Camera.area, VehicleSession, ParkingConfirmation)
@@ -76,7 +76,7 @@ def vehicle_route(db: Session, vehicle: Vehicle, limit: int, now: datetime,
             ParkingConfirmation.registration_number == plate,
         ))
         .where(Event.registration_number == plate)
-        .order_by(Event.timestamp.desc(), Event.event_uuid).limit(limit)
+        .order_by(Event.timestamp.desc(), Event.event_uuid.desc()).limit(limit)
     ).all()
     events = events_out(db, [row[0] for row in rows])
     visit, confirmation = rows[0][3:] if rows else (None, None)

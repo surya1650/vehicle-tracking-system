@@ -95,6 +95,22 @@ Use `--agnostic-nms` or set `YOLO_AGNOSTIC_NMS=true` to suppress overlapping box
 
 ## 4. Recognition, API, and session behavior
 
+### Daily gate counts
+
+Open **Gate counts** to see entries and exits for a site date and gate, with hourly totals and a breakdown by vehicle type. Select a type's count to see the underlying crossings. Operators can exclude a false crossing or restore it with an audit reason. Plate recognition evidence is linked when it exists.
+
+Gate workers queue crossings before OCR and upload them with their original camera, gate, and event UUID. Each accepted crossing contributes once, including crossings with unknown plates or uncertain vehicle types. `TRACKING` cameras record in-yard sightings and are outside these gate totals. The **Overview** page continues to report plate-verified movements and vehicle visits.
+
+For a counts-only trial, register a gate camera for your MP4, configure its tripwire, set its source variable to the recording, and run the worker with a recording time and UTC offset. Use a test gate and select the recording date in **Gate counts**.
+
+```powershell
+& $Python -m vision.camera --camera test_gate --counts-only --interval 2 --video-start-time "2026-11-18T10:30:00+05:30"
+```
+
+For RTSP, use the same `--counts-only` option and omit `--video-start-time`. Omit `--counts-only` to also run plate recognition. Use **Automatic** with the correct entry side for a bidirectional lane.
+
+### Plate recognition and visits
+
 - Each crossing saves a recovery checkpoint, then collects its track's recent vehicle crops and subsequent observations. A bounded worker chooses candidates by crop quality. Interrupted jobs and saturation become explicit review events. Candidate association uses plate positions relative to the target and other visible vehicles.
 - OCR voting uses detector and OCR confidence and counts distinct frames. Conflicting readings, ambiguous associations, unrecognized formats, and low agreement remain in review. It preserves original observations. Common Indian registrations and BH-series rules are included. Repeat `--plate-format` or set `PLATE_FORMATS` to a JSON array of accepted regular expressions for additional formats.
 - The uploader retains undelivered files and moves acknowledged events into `.sent`. API retries with the same UUID and canonical payload return the existing event. A different payload under the same UUID is a conflict. Use `--recording-id` to pin a standalone replay identity across path changes.
@@ -105,11 +121,37 @@ FastALPR 0.4.0 was checked against its official API using OpenCV BGR input and O
 
 ## 5. Hikvision RTSP and operations
 
-Register another camera in the dashboard, configure its wire and direction, and set a `CAMERA_SOURCE_*` variable on the worker to the RTSP URL. A typical Hikvision path is `/Streaming/Channels/101`. Store the complete URL with its credentials in the worker's environment or a private `.env`, and enter only the variable name in the dashboard.
+### Connect one authenticated NVR channel
+
+Ask your department's CCTV administrator for the NVR's LAN address, configured RTSP port, the gate camera's channel number and main-stream path, and an account allowed to view that channel. Connect the worker laptop to the approved department network or VPN. A successful connection to the RTSP port confirms network reachability. Seeing the correct gate feed in the portal also confirms access to the channel.
+
+For Hikvision, channel 1 commonly has main-stream path `/Streaming/Channels/101` and substream path `/Streaming/Channels/102`. Use the path and port supplied by the CCTV administrator. [Hikvision RTSP guide](https://supportusa.hikvision.com/support/solutions/articles/17000129064-how-do-i-get-my-rtsp-stream-)
+
+In the private `.env` at the root of this repository on the worker laptop, replace these placeholders with the approved values. Percent-encode the username and password separately if they contain reserved URL characters such as `@` or `#`. The ingestion sign-in is the local portal's `INGEST` account created in step 2.
+
+```dotenv
+CAMERA_SOURCE_GATE_IN='rtsp://NVR_USER:NVR_PASSWORD@NVR_LAN_IP:NVR_RTSP_PORT/Streaming/Channels/101'
+ANPR_INGEST_USERNAME=vision-ingest
+ANPR_INGEST_PASSWORD='LOCAL_PORTAL_INGEST_PASSWORD'
+```
+
+In **Camera administration**, register an enabled camera with ID `gate_in`, source variable `CAMERA_SOURCE_GATE_IN`, and the gate ID and tripwire for that lane. Select **Entry only** for an entry-only lane or **Automatic** and the calibrated entry side for a bidirectional lane. Start with counts and confirm that a known crossing appears under **Gate counts**. Remove `--counts-only` to also run plate recognition.
+
+```powershell
+& $Python -m vision.camera --camera gate_in --counts-only --interval 3
+```
+
+### Configure and operate camera workers
+
+To prefill a new camera form from the configured source names, open **Camera administration → Discovered sources**, click **Discover cameras**, and select a source. For example, `CAMERA_SOURCE_MAIN_GATE` suggests ID `main_gate`. The portal shows the variable name and the worker reads the corresponding URL.
+
+For an existing Compose setup, set `ANPR_CAMERA_ENV_FILE=./.env` in your `.env` before rebuilding for the first time. You can also point `ANPR_CAMERA_ENV_FILE` at a separate worker settings file on the portal host.
 
 ```powershell
 & $Python -m vision.camera --camera main_gate --interval 3
 ```
+
+**Sample replay** plays the [Supervisely highway sample](https://ecosystem.supervisely.com/projects/static-camera-vehicle-tracking-sample) with its published track IDs. Import the pinned archive with `python -m validation.supervisely_sample` from the repository root. The replay is available under **Sample replay** and uses camera ID `supervisely-highway`. The sample annotations appear on the recording. Live gate records come from the configured camera workers.
 
 Run one process per camera. Restart that process after changing camera settings. Acquisition uses FFmpeg timeouts, a bounded queue, and exponential reconnect backoff. The worker publishes its heartbeat and an authenticated, bounded-rate JPEG preview. On reconnect or stream timestamp discontinuity, it resets track and wire state. The report includes RTSP presentation timing when available, while event timestamps use UTC receipt time. Synchronize workers and cameras to the site clock. A worker falling behind may drop buffered frames, so benchmark the sampling interval against your site's traffic.
 

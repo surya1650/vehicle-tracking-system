@@ -44,7 +44,18 @@ export type Camera = {
   tripwire: [number, number, number, number] | null; enabled: boolean;
   detection_threshold: number; status: string; last_seen: string | null;
 };
+export type DiscoveredCamera = { id: string; source_binding: string; registered_as: string | null };
 export type MovementPoint = { label: string; entries: number; exits: number };
+export type CrossingDirection = "IN" | "OUT";
+export type Crossing = {
+  event_uuid: string; timestamp: string; camera_id: string; gate_id: string; direction: CrossingDirection;
+  track_id: number; frame_number: number | null; vehicle_type: string | null; class_confidence: number | null;
+  excluded: boolean; recognition_event: boolean;
+};
+export type GateCountReport = {
+  date: string; timezone: string; gates: { id: string; name: string }[]; entries: number; exits: number;
+  hourly: MovementPoint[]; categories: { vehicle_type: string; entries: number; exits: number }[];
+};
 export type Summary = {
   date: string; timezone: string; entries: number; exits: number; inside: number; pending: number;
   unmatched_exits: number; active_cameras: number; offline_cameras: number;

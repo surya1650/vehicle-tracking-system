@@ -4,6 +4,7 @@ import argparse
 import json
 import logging
 import os
+from bisect import bisect_right
 from pathlib import Path
 from time import perf_counter, sleep
 
@@ -24,6 +25,7 @@ class DeliveryClient:
     def __init__(self, url: str, username: str, password: str) -> None:
         self.client = httpx.Client(base_url=url.rstrip("/") + "/api/v1/", timeout=10)
         self.credentials = {"username": username, "password": password}
+        self._last_attempt: dict[Path, Path] = {}
 
     def request(self, method: str, path: str, **kwargs) -> httpx.Response:
         for _ in range(2):
@@ -37,17 +39,32 @@ class DeliveryClient:
             self.client.headers.pop("Authorization")
         return result
 
-    def send_dir(self, outbox: Path, camera: str, gate: str, limit: int | None = None) -> bool:
+    def send_dir(self, outbox: Path, camera: str | None = None, gate: str | None = None,
+                 limit: int | None = None, *, crossings: bool = False) -> bool:
+        paths = sorted(outbox.glob("*.json"))
+        if limit is not None:
+            previous = self._last_attempt.get(outbox)
+            if previous is not None:
+                # Resume after the last attempt so rejected files cannot block the queue.
+                start = bisect_right(paths, previous)
+                paths = paths[start:] + paths[:start]
+            paths = paths[:limit]
         complete = True
-        for path in sorted(outbox.glob("*.json"))[:limit]:
+        for path in paths:
+            if limit is not None:
+                self._last_attempt[outbox] = path
             started = perf_counter()
             try:
                 document = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(document, dict):
+                    raise ValueError("An outbox event must be a JSON object.")
                 if document.get("timestamp") is None:
                     raise ValueError("Recording start timestamp is required before submitting.")
-                payload = {**{name: document[name] for name in UPLOAD_FIELDS if name in document},
-                           "camera_id": camera, "gate_id": gate}
-                response = self.request("POST", "events", json=payload)
+                payload = document if crossings else {
+                    **{name: document[name] for name in UPLOAD_FIELDS if name in document},
+                    "camera_id": camera, "gate_id": gate,
+                }
+                response = self.request("POST", "crossings" if crossings else "events", json=payload)
                 if response.status_code not in (200, 201):
                     logger.warning("delivery_rejected %s status=%d", path.stem, response.status_code)
                     complete = False
@@ -73,11 +90,14 @@ def main() -> int:
     load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default=os.environ.get("ANPR_API_URL", "http://127.0.0.1:8010"))
-    parser.add_argument("--camera", required=True)
-    parser.add_argument("--gate", required=True)
+    parser.add_argument("--camera")
+    parser.add_argument("--gate")
+    parser.add_argument("--crossings", action="store_true", help="Deliver a physical-crossing outbox")
     parser.add_argument("--outbox", type=Path, default=Path(os.environ.get("ANPR_OUTBOX", "data/outbox")))
     parser.add_argument("--watch", action="store_true", help="Keep retrying and delivering new files")
     args = parser.parse_args()
+    if not args.crossings and not (args.camera and args.gate):
+        parser.error("Supply --camera and --gate when delivering plate recognition events.")
     username = os.environ.get("ANPR_INGEST_USERNAME")
     password = os.environ.get("ANPR_INGEST_PASSWORD")
     if not username or not password:
@@ -87,7 +107,7 @@ def main() -> int:
     client = DeliveryClient(args.url, username, password)
     try:
         while True:
-            complete = client.send_dir(args.outbox, args.camera, args.gate)
+            complete = client.send_dir(args.outbox, args.camera, args.gate, crossings=args.crossings)
             if not args.watch:
                 return int(not complete)
             sleep(3)

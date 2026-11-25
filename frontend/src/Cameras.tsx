@@ -1,6 +1,6 @@
 import { Camera as CameraIcon, Plus, Radio, Save } from "lucide-react";
 import { useState, type FormEvent } from "react";
-import { request, useResource, when, type Camera, type EventRow, type LiveStatus } from "./api";
+import { request, useResource, when, type Camera, type DiscoveredCamera, type EventRow, type LiveStatus } from "./api";
 import { Badge, Empty, ErrorNote, SecureImage } from "./components";
 import { EventLink } from "./Movements";
 
@@ -40,10 +40,14 @@ export function Live({ token, selectEvent, initialCamera }: {
   </>;
 }
 
-function CameraForm({ camera, token, onSaved }: { camera: Camera | null; token: string; onSaved: (id: string) => void }) {
+function CameraForm({ camera, source, token, onSaved }: {
+  camera: Camera | null; source?: DiscoveredCamera; token: string; onSaved: (id: string) => void;
+}) {
   const [state, setState] = useState({
-    id: camera?.id || "", name: camera?.name || "", gate_id: camera?.gate_id || "", area: camera?.area || "",
-    source_binding: camera?.source_binding || "", direction: camera?.direction || "AUTO", entry_side: camera?.entry_side || "positive",
+    id: camera?.id || source?.id || "", name: camera?.name || source?.id.replaceAll("_", " ") || "",
+    gate_id: camera?.gate_id || "", area: camera?.area || "",
+    source_binding: camera?.source_binding || source?.source_binding || "",
+    direction: camera?.direction || "AUTO", entry_side: camera?.entry_side || "positive",
     width: camera?.width?.toString() || "", height: camera?.height?.toString() || "",
     tripwire: camera?.tripwire?.join(",") || "",
     detection_threshold: camera?.detection_threshold.toString() || "0.1", enabled: camera?.enabled ?? true,
@@ -106,21 +110,44 @@ export function Cameras({ token, admin, revision, refresh }: {
   token: string; admin: boolean; revision: number; refresh: () => void;
 }) {
   const cameras = useResource<Camera[]>("/cameras", token, 10000, revision);
+  const [discoveryRun, setDiscoveryRun] = useState(0);
+  const sources = useResource<DiscoveredCamera[]>(admin && discoveryRun ? "/cameras/discovery/sources" : null,
+    token, 0, revision + discoveryRun);
+  const discovering = !!discoveryRun && !sources.data && !sources.error;
   const [selected, setSelected] = useState<string | null>(null);
+  const [source, setSource] = useState<DiscoveredCamera>();
   const [message, setMessage] = useState("");
   const current = cameras.data?.find(camera => camera.id === selected) || null;
   return <>
     <header className="page-heading"><div><h1>Camera administration</h1><p>Manage gate assignments, source bindings, and tripwire settings.</p></div>
-      {admin && <button className="button primary" onClick={() => { setSelected(""); setMessage(""); }}><Plus size={17} /> Add camera</button>}</header>
+      {admin && <button className="button primary" onClick={() => { setSelected(""); setSource(undefined); setMessage(""); }}><Plus size={17} /> Add camera</button>}</header>
     {cameras.error && <ErrorNote message={cameras.error} />}
     {message && <p role="status" className="form-status">{message}</p>}
     <div className="admin-grid">
+      <div className="camera-lists">
       <section className="card table-card"><div className="section-heading"><h2>Cameras</h2></div>
         {cameras.data?.length ? cameras.data.map(camera => <button className={`camera-row ${camera.id === selected ? "selected" : ""}`} key={camera.id}
           onClick={() => { setSelected(camera.id); setMessage(""); }}><span><strong>{camera.name}</strong><small>{camera.id} · {camera.gate_id}</small></span>
           <Badge value={camera.status} /></button>) : <Empty title={cameras.data ? "No cameras configured" : "Loading cameras"} />}</section>
+      {admin && <section className="card table-card"><div className="section-heading camera-discovery-heading"><h2>Discovered sources</h2>
+        <button type="button" className="button secondary" disabled={discovering}
+          onClick={() => setDiscoveryRun(value => value + 1)}>
+          <Radio size={16} /> {discovering ? "Discovering…" : "Discover cameras"}
+        </button></div>
+        {sources.error ? <ErrorNote message={sources.error} /> : sources.data?.length ? sources.data.map(candidate => (
+          <button type="button" className="camera-row" key={candidate.source_binding}
+            disabled={!!candidate.registered_as} onClick={() => { setSource(candidate); setSelected(""); setMessage(""); }}>
+            <span><strong>{candidate.registered_as || candidate.id}</strong><small>{candidate.source_binding}</small></span>
+            <Badge value={candidate.registered_as ? "REGISTERED" : "AVAILABLE"} />
+          </button>
+        )) : discovering ? <p className="camera-discovery-status muted" role="status">Checking configured camera sources…</p>
+          : <Empty title={discoveryRun ? "No camera sources found" : "Find configured cameras"}
+            detail={discoveryRun ? "Add a camera source to the local worker settings, then try again." : undefined} />}
+      </section>}
+      </div>
       <section className="card table-card camera-settings"><div className="section-heading"><h2>{current ? current.name : selected === "" ? "New camera" : "Camera settings"}</h2></div>
-        {admin && (current || selected === "") ? <CameraForm key={selected} camera={current} token={token} onSaved={id => {
+        {admin && (current || selected === "") ? <CameraForm key={selected || source?.source_binding || "new"}
+          camera={current} source={source} token={token} onSaved={id => {
           setSelected(id); setMessage("Camera settings saved."); refresh();
         }} /> : current ? <dl className="camera-detail">
           <dt>Gate</dt><dd>{current.gate_id}</dd><dt>Camera area</dt><dd>{current.area || "—"}</dd>
