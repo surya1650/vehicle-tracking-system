@@ -1,13 +1,37 @@
 """Publish a bounded-rate, annotated JPEG and simple frame telemetry."""
 
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
+from uuid import uuid4
 
 import cv2
 
 from vision.sources.base_source import Frame
+
+logger = logging.getLogger(__name__)
+
+
+def _replace_preview(path: Path, data: bytes) -> bool:
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_bytes(data)
+        for delay in (0.01, 0.02, 0.04, 0.08, 0):
+            try:
+                temporary.replace(path)
+                return True
+            except PermissionError as error:
+                # Windows readers can briefly block an atomic replacement.
+                if getattr(error, "winerror", None) not in {5, 32, 33}:
+                    raise
+                if delay:
+                    sleep(delay)
+        logger.debug("live_preview_file_busy file=%s", path.name)
+        return False
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 class LivePreview:
@@ -20,7 +44,7 @@ class LivePreview:
     def ready(self) -> bool:
         return monotonic() >= self.next_preview
 
-    def publish(self, frame: Frame, tracks: int, crossings: int) -> None:
+    def publish(self, frame: Frame, tracks: int, crossings: int) -> bool:
         image = frame.image
         height, width = image.shape[:2]
         scale = min(1, 960 / max(height, width))
@@ -35,9 +59,8 @@ class LivePreview:
             "elapsed_seconds": frame.elapsed_seconds, "published_at": datetime.now(timezone.utc).isoformat(),
             "tracks": tracks, "crossings": crossings,
         }
-        for path, data in ((self.image_path, jpeg.tobytes()),
-                           (self.metadata_path, json.dumps(metadata).encode("utf-8"))):
-            temporary = path.with_suffix(".tmp-" + path.suffix[1:])
-            temporary.write_bytes(data)
-            temporary.replace(path)
+        published = _replace_preview(self.image_path, jpeg.tobytes()) and _replace_preview(
+            self.metadata_path, json.dumps(metadata).encode("utf-8"),
+        )
         self.next_preview = monotonic() + 0.25
+        return published
