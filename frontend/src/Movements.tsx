@@ -1,22 +1,24 @@
-import { ArrowUpRight, Filter, Search } from "lucide-react";
+import { ArrowUpRight, Download, Filter, Search } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import {
-  displayPlate, duration, percent, readable, request, useResource, when,
+  displayPlate, download, duration, percent, readable, request, useResource, when,
   type EventDetail, type EventRow, type Session,
 } from "./api";
-import { Badge, Dialog, Empty, ErrorNote, EventTable, Pager, SecureImage } from "./components";
+import { Badge, Dialog, Empty, ErrorNote, EventTable, Pager, PlateLink, SecureImage } from "./components";
 
 const PAGE_SIZE = 20;
 type Filters = { plate: string; gate: string; direction: string; verification: string; since: string; until: string };
 const initialFilters: Filters = { plate: "", gate: "", direction: "", verification: "", since: "", until: "" };
 
-export function History({ token, review = false, revision, selectEvent }: {
-  token: string; review?: boolean; revision: number; selectEvent: (id: string) => void;
+export function History({ token, review = false, operator = false, revision, selectEvent }: {
+  token: string; review?: boolean; operator?: boolean; revision: number; selectEvent: (id: string) => void;
 }) {
   const [filters, setFilters] = useState(initialFilters);
   const [applied, setApplied] = useState(initialFilters);
   const [page, setPage] = useState(0);
-  const params = new URLSearchParams({ limit: String(PAGE_SIZE), offset: String(page * PAGE_SIZE) });
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState("");
+  const params = new URLSearchParams();
   for (const [key, value] of Object.entries(applied)) {
     if (!value.trim()) continue;
     if (key === "since" || key === "until") {
@@ -26,8 +28,22 @@ export function History({ token, review = false, revision, selectEvent }: {
     } else params.set(key, value.trim());
   }
   if (review) params.set("verification", "PENDING");
+  const exportPath = `/events/export.csv?${params}`;
+  params.set("limit", String(PAGE_SIZE));
+  params.set("offset", String(page * PAGE_SIZE));
   const { data, error } = useResource<EventRow[]>(`/vehicles/history?${params}`, token, review ? 5000 : 0, revision);
   function change(key: keyof Filters, value: string) { setFilters(current => ({ ...current, [key]: value })); }
+  async function exportCsv() {
+    setExporting(true);
+    setExportError("");
+    try {
+      await download(exportPath, token);
+    } catch (reason) {
+      setExportError((reason as Error).message);
+    } finally {
+      setExporting(false);
+    }
+  }
   function apply(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setApplied(filters);
@@ -35,7 +51,10 @@ export function History({ token, review = false, revision, selectEvent }: {
   }
   return <>
     <header className="page-heading"><div><h1>{review ? "Recognition review" : "Movement history"}</h1>
-      <p>{review ? "Inspect plate evidence and verify unresolved events." : "Search entries, exits, and camera sightings."}</p></div></header>
+      <p>{review ? "Inspect plate evidence and verify unresolved events." : "Search entries, exits, and camera sightings."}</p></div>
+      {!review && operator && <button className="button secondary" disabled={exporting} onClick={exportCsv}>
+        <Download size={15} /> {exporting ? "Exporting…" : "Export CSV"}</button>}</header>
+    {exportError && <ErrorNote message={exportError} />}
     {!review && <form className="card filter-card" onSubmit={apply}>
       <label>Registration<div className="input-icon"><Search size={16} /><input placeholder="Search plates" value={filters.plate}
         onChange={e => change("plate", e.target.value)} maxLength={24} /></div></label>
@@ -58,8 +77,8 @@ export function History({ token, review = false, revision, selectEvent }: {
   </>;
 }
 
-export function Inside({ token, revision, selectEvent }: {
-  token: string; revision: number; selectEvent: (id: string) => void;
+export function Inside({ token, revision, overstay, selectEvent }: {
+  token: string; overstay?: number; revision: number; selectEvent: (id: string) => void;
 }) {
   const [page, setPage] = useState(0);
   const { data, error } = useResource<Session[]>(
@@ -72,12 +91,12 @@ export function Inside({ token, revision, selectEvent }: {
       {!data?.length ? !error && <Empty title={data ? "No open visits" : "Loading vehicles"} />
         : <div className="table-wrap"><table>
           <thead><tr><th>Registration</th><th>Vehicle category</th><th>Entry gate</th><th>Entry time</th><th>Duration</th><th>Entry snapshot</th><th>Status</th></tr></thead>
-          <tbody>{data.map(item => <tr key={item.id}><td className="plate">{item.registration_number}</td>
+          <tbody>{data.map(item => <tr key={item.id}><td><PlateLink plate={item.registration_number} /></td>
             <td className="capitalize">{item.vehicle_type || "—"}</td><td>{item.entry_gate || "—"}</td>
             <td>{when(item.entry_time)}</td><td>{duration(item.duration_seconds)}</td><td>
               {item.entry_event_id && <button className="thumbnail" onClick={() => selectEvent(item.entry_event_id!)} aria-label={`View entry for ${item.registration_number}`}>
                 <SecureImage path={`/events/${item.entry_event_id}/evidence/vehicle`} token={token} label="Entry snapshot" /></button>}
-            </td><td><Badge value={item.status} /></td></tr>)}</tbody>
+            </td><td><Badge value={overstay && item.duration_seconds !== null && item.duration_seconds > overstay ? "OVERSTAY" : item.status} /></td></tr>)}</tbody>
         </table></div>}
       {data && <Pager page={page} length={data.length} size={PAGE_SIZE} onPage={setPage} />}
     </section>

@@ -139,7 +139,7 @@ def camera_out(camera: Camera) -> CameraOut:
     )
 
 
-def summary(db: Session, day: date, zone: ZoneInfo) -> dict:
+def summary(db: Session, day: date, zone: ZoneInfo, overstay: timedelta) -> dict:
     today = datetime.combine(day, time.min, zone)
     cutoff = datetime.combine(day + timedelta(days=1), time.min, zone)
     start = datetime.combine(day - timedelta(days=6), time.min, zone)
@@ -168,6 +168,10 @@ def summary(db: Session, day: date, zone: ZoneInfo) -> dict:
         "entries": daily[day]["IN"], "exits": daily[day]["OUT"],
         "inside": count(VehicleSession, VehicleSession.status == "INSIDE"),
         "pending": count(Event, Event.verification_status == "PENDING"),
+        "overstays": count(VehicleSession, VehicleSession.status == "INSIDE",
+                           VehicleSession.entry_time < now - overstay),
+        "overstay_seconds": overstay.total_seconds(),
+        "open_alerts": count(Alert, Alert.acknowledged_at.is_(None)),
         "unmatched_exits": count(Alert, Alert.kind == "UNMATCHED_EXIT",
                                  Alert.timestamp >= today, Alert.timestamp < cutoff),
         "active_cameras": cameras["ACTIVE"], "offline_cameras": cameras["OFFLINE"],

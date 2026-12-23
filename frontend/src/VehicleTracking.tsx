@@ -4,15 +4,15 @@ import { duration, useResource, when, type Parking, type VehicleRoute } from "./
 import { Badge, Empty, ErrorNote, SecureImage } from "./components";
 import { ParkingEditor, RegistryCheckEditor, VehicleDetails, VehicleProfileEditor, VisitHistory } from "./VehicleSiteRecords";
 
-export function VehicleTracking({ token, role, revision, selectEvent, openCamera }: {
+export function VehicleTracking({ token, role, revision, plate, selectEvent, openCamera }: {
+  plate: string;
   token: string;
   role: string;
   revision: number;
   selectEvent: (id: string) => void;
   openCamera: (id: string) => void;
 }) {
-  const [input, setInput] = useState("");
-  const [plate, setPlate] = useState("");
+  const [input, setInput] = useState(plate);
   const [lookup, setLookup] = useState(0);
   const [editProfile, setEditProfile] = useState(false);
   const [editRegistry, setEditRegistry] = useState(false);
@@ -29,7 +29,7 @@ export function VehicleTracking({ token, role, revision, selectEvent, openCamera
 
   function search(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setPlate(input);
+    window.location.hash = `/tracking/${input}`;
     setLookup(value => value + 1);
     setMessage("");
   }

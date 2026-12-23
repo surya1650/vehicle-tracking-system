@@ -13,6 +13,7 @@ from backend.models import Alert, AuditLog, Camera, Detection, Event, GateCrossi
 from backend.schemas import CrossingIn, EventIn, ToggleIn, VerifyIn
 
 
+MOVEMENT_ALERTS = ("DUPLICATE_ENTRY", "UNMATCHED_EXIT")
 CROSSING_IDENTITY_FIELDS = ("camera_id", "gate_id", "direction", "timestamp", "track_id")
 
 
@@ -48,7 +49,22 @@ def ensure_vehicle(db: Session, plate: str, category: str | None) -> None:
 def rebuild_sessions(db: Session, plate: str) -> None:
     # The event ledger and its corrections remain authoritative, including late arrivals.
     db.execute(delete(VehicleSession).where(VehicleSession.registration_number == plate))
-    db.execute(delete(Alert).where(Alert.registration_number == plate))
+    # Unchanged alerts keep their row, so a correction elsewhere in the history preserves acknowledgements.
+    stale = {alert.id: alert for alert in db.scalars(select(Alert).where(
+        Alert.registration_number == plate, Alert.kind.in_(MOVEMENT_ALERTS),
+    ))}
+
+    def raise_alert(event: Event, kind: str) -> None:
+        existing = stale.get(event.event_uuid)
+        if existing is not None and existing.kind == kind:
+            del stale[event.event_uuid]
+            return
+        if existing is not None:
+            db.delete(stale.pop(event.event_uuid))
+            db.flush()
+        db.add(Alert(id=event.event_uuid, event_uuid=event.event_uuid, registration_number=plate,
+                     kind=kind, timestamp=event.timestamp))
+
     events = db.scalars(
         select(Event).where(Event.registration_number == plate, Event.direction.in_(("IN", "OUT")))
         .order_by(Event.timestamp, Event.event_uuid)
@@ -57,8 +73,7 @@ def rebuild_sessions(db: Session, plate: str) -> None:
     for event in events:
         if event.direction == "IN":
             if inside is not None:
-                db.add(Alert(id=event.event_uuid, event_uuid=event.event_uuid,
-                             registration_number=plate, kind="DUPLICATE_ENTRY", timestamp=event.timestamp))
+                raise_alert(event, "DUPLICATE_ENTRY")
                 continue
             inside = VehicleSession(
                 id=event.event_uuid, registration_number=plate, entry_event_id=event.event_uuid,
@@ -66,8 +81,7 @@ def rebuild_sessions(db: Session, plate: str) -> None:
             )
             db.add(inside)
         elif inside is None:
-            db.add(Alert(id=event.event_uuid, event_uuid=event.event_uuid,
-                         registration_number=plate, kind="UNMATCHED_EXIT", timestamp=event.timestamp))
+            raise_alert(event, "UNMATCHED_EXIT")
             db.add(VehicleSession(
                 id=event.event_uuid, registration_number=plate, exit_event_id=event.event_uuid,
                 exit_camera_id=event.camera_id, exit_time=event.timestamp, status="EXCEPTION",
@@ -79,6 +93,9 @@ def rebuild_sessions(db: Session, plate: str) -> None:
             inside.duration_seconds = (event.timestamp - inside.entry_time).total_seconds()
             inside.status = "EXITED"
             inside = None
+    for alert in stale.values():
+        db.delete(alert)
+    db.flush()
 
 
 def save_event(db: Session, source: EventIn | ToggleIn, actor: str) -> tuple[Event, bool]:
@@ -158,7 +175,8 @@ def verify_event(db: Session, source: VerifyIn, actor: str) -> Event:
     old = event.registration_number
     if event.verification_status == "VERIFIED" and old == source.plate_number:
         return event
-    plates = sorted({plate for plate in (old, source.plate_number) if plate is not None})
+    # Rebuild the previous registration first. Its derived rows share the event's identifier.
+    plates = [plate for plate in dict.fromkeys((old, source.plate_number)) if plate is not None]
     lock(db, [f"plate:{plate}" for plate in plates])
     ensure_vehicle(db, source.plate_number, event.vehicle_type)
     event.registration_number = source.plate_number

@@ -316,3 +316,32 @@ class AlertOut(BaseModel):
     registration_number: str
     kind: str
     timestamp: datetime
+    severity: Literal["CRITICAL", "WARNING", "NOTICE"]
+    detail: str | None
+    camera_id: str
+    gate_id: str
+    direction: EventDirection
+    acknowledged_at: datetime | None
+    acknowledged_by: str | None
+    acknowledgement_notes: str | None
+
+
+class AcknowledgeIn(Input):
+    notes: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+
+class WatchlistIn(Input):
+    level: Literal["BLOCK", "WATCH"]
+    reason: Name120
+    expires_at: AwareDatetime | None = None
+
+
+class WatchlistOut(BaseModel):
+    registration_number: str
+    level: Literal["BLOCK", "WATCH"]
+    reason: str
+    expires_at: datetime | None
+    updated_by: str
+    updated_at: datetime
+    active: bool
+    inside: bool

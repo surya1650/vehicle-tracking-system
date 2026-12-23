@@ -5,11 +5,16 @@ import {
 } from "./api";
 
 export function Badge({ value }: { value: string }) {
-  const kind = ["ACTIVE", "IN", "AUTO", "VERIFIED", "INSIDE", "MATCHED", "VALID"].includes(value) ? "positive"
-    : ["PENDING", "RECONNECTING", "AMBIGUOUS", "EXPIRED", "NEEDS_RECONFIRMATION"].includes(value) ? "warning"
+  const kind = ["ACTIVE", "IN", "AUTO", "VERIFIED", "INSIDE", "MATCHED", "VALID", "ACKNOWLEDGED"].includes(value) ? "positive"
+    : ["PENDING", "RECONNECTING", "AMBIGUOUS", "EXPIRED", "NEEDS_RECONFIRMATION", "WARNING", "WATCH", "OVERSTAY"].includes(value) ? "warning"
+    : ["CRITICAL", "BLOCK"].includes(value) ? "danger"
     : ["OUT", "EXITED"].includes(value) ? "info" : "neutral";
   const label = ({ IN: "Entry", OUT: "Exit", AUTO: "Automatic", PENDING: "Needs review" } as Record<string, string>)[value] || readable(value);
   return <span className={`badge ${kind}`}>{value === "IN" && <ArrowDownLeft size={13} />}{value === "OUT" && <ArrowUpRight size={13} />}{label}</span>;
+}
+
+export function PlateLink({ plate }: { plate: string }) {
+  return <a className="plate plate-link" href={`#/tracking/${plate}`}>{plate}</a>;
 }
 
 export function Empty({ title, detail }: { title: string; detail?: string }) {
@@ -44,7 +49,7 @@ export function EventTable({ rows, onEvent }: { rows: EventRow[]; onEvent: (id: 
   return <div className="table-wrap"><table>
     <thead><tr><th>Registration</th><th>Movement</th><th>Gate</th><th>Recorded at</th><th>Verification</th><th>OCR confidence</th><th><span className="sr-only">Details</span></th></tr></thead>
     <tbody>{rows.map(row => <tr key={row.event_uuid}>
-      <td><span className="plate">{displayPlate(row)}</span>{row.vehicle_type && <div className="subtle capitalize">{row.vehicle_type}</div>}</td>
+      <td>{row.registration_number ? <PlateLink plate={row.registration_number} /> : <span className="plate">{displayPlate(row)}</span>}{row.vehicle_type && <div className="subtle capitalize">{row.vehicle_type}</div>}</td>
       <td><Badge value={row.direction} /></td><td>{row.gate_id}</td><td className="muted">{when(row.timestamp)}</td>
       <td><Badge value={row.verification_status} /></td><td>{percent(row.ocr_confidence)}</td>
       <td><button type="button" className="text-button" onClick={() => onEvent(row.event_uuid)}>Details <ArrowUpRight size={14} /></button></td>

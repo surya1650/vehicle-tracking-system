@@ -21,6 +21,7 @@ services:
       DATABASE_URL: postgresql+psycopg://anpr:${POSTGRES_PASSWORD}@db:5432/anpr
       API_SIGNING_KEY: ${API_SIGNING_KEY:?Set API_SIGNING_KEY in .env}
       SITE_TIMEZONE: ${SITE_TIMEZONE:-Asia/Kolkata}
+      SITE_OVERSTAY_HOURS: ${SITE_OVERSTAY_HOURS:-12}
       ANPR_IMAGE_RETENTION_DAYS: ${ANPR_IMAGE_RETENTION_DAYS:-30}
       ANPR_CAMERA_CONFIG: /run/gate-monitor/camera-sources.env
     ports:

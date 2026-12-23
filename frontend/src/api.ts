@@ -32,6 +32,17 @@ export type VehicleRoute = {
   duration_seconds: number | null; site_date: string; profile: VehicleProfile; parking: Parking | null;
   history: (EventRow & { camera_name: string; camera_area: string | null })[];
 };
+export type AlertRow = {
+  id: string; event_uuid: string; registration_number: string; kind: string; timestamp: string;
+  severity: "CRITICAL" | "WARNING" | "NOTICE"; detail: string | null; camera_id: string; gate_id: string;
+  direction: EventRow["direction"]; acknowledged_at: string | null; acknowledged_by: string | null;
+  acknowledgement_notes: string | null;
+};
+export type WatchlistEntry = {
+  registration_number: string; level: "BLOCK" | "WATCH"; reason: string; expires_at: string | null;
+  updated_by: string; updated_at: string; active: boolean; inside: boolean;
+};
+export type AuditRow = { actor: string; action: string; details: Record<string, unknown>; timestamp: string };
 export type Session = {
   id: string; registration_number: string; vehicle_type: string | null; entry_event_id: string | null;
   entry_time: string | null; exit_time: string | null; entry_gate: string | null; entry_camera_id: string | null;
@@ -58,14 +69,14 @@ export type GateCountReport = {
 };
 export type Summary = {
   date: string; timezone: string; entries: number; exits: number; inside: number; pending: number;
-  unmatched_exits: number; active_cameras: number; offline_cameras: number;
+  unmatched_exits: number; active_cameras: number; offline_cameras: number; reconnecting_cameras: number;
+  open_alerts: number; overstays: number; overstay_seconds: number;
   hourly: MovementPoint[]; daily: MovementPoint[]; categories: Record<string, number>;
 };
 export type LiveStatus = {
   number: number; tracks: number; crossings: number; timestamp: string | null;
   elapsed_seconds: number; published_at: string;
 };
-export type Alert = { id: string; event_uuid: string; registration_number: string; kind: string; timestamp: string };
 
 export const api = "/api/v1";
 
@@ -97,8 +108,7 @@ export async function request<T>(path: string, token: string, options?: RequestI
 type Resource<T> = { data?: T; error?: string; errorStatus?: number };
 
 export function useResource<T>(path: string | null, token: string, interval = 0, revision = 0): Resource<T> {
-  const [result, setResult] = useState<Resource<T> & { key: string }>();
-  const key = `${path}:${revision}`;
+  const [result, setResult] = useState<Resource<T> & { path: string }>();
   useEffect(() => {
     if (!path) return;
     const controller = new AbortController();
@@ -106,11 +116,16 @@ export function useResource<T>(path: string | null, token: string, interval = 0,
     async function load() {
       try {
         const data = await request<T>(path!, token, { signal: controller.signal });
-        if (!controller.signal.aborted) setResult({ key, data });
+        if (!controller.signal.aborted) setResult({ path: path!, data });
       } catch (error) {
-        if (!controller.signal.aborted) setResult({
-          key, error: (error as Error).message, errorStatus: error instanceof RequestError ? error.status : undefined,
-        });
+        if (controller.signal.aborted) return;
+        const status = error instanceof RequestError ? error.status : undefined;
+        // Keep the last good data on screen through an outage. A 4xx answer replaces it.
+        const outage = status === undefined || status >= 500;
+        setResult(previous => ({
+          path: path!, error: (error as Error).message, errorStatus: status,
+          data: outage && previous?.path === path ? previous.data : undefined,
+        }));
       } finally {
         if (interval && !controller.signal.aborted) timer = window.setTimeout(load, interval);
       }
@@ -120,8 +135,19 @@ export function useResource<T>(path: string | null, token: string, interval = 0,
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [path, token, interval, key]);
-  return result?.key === key ? result : {};
+  }, [path, token, interval, revision]);
+  return result?.path === path ? result : {};
+}
+
+export async function download(path: string, token: string) {
+  const response = await fetchApi(path, token);
+  const name = /filename="([^"]+)"/.exec(response.headers.get("Content-Disposition") || "")?.[1] || "export.csv";
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
 export function useProtectedImage(path: string | null, token: string, interval = 0) {
