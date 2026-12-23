@@ -162,11 +162,30 @@ class Snapshot(Base):
 
 class Alert(Base):
     __tablename__ = "alerts"
+    __table_args__ = (
+        Index("ix_alerts_open", "severity", "timestamp", postgresql_where=text("acknowledged_at IS NULL")),
+    )
     id: Mapped[UUID] = mapped_column(primary_key=True)
     event_uuid: Mapped[UUID] = mapped_column(ForeignKey("vehicle_events.event_uuid"), index=True)
     registration_number: Mapped[str] = mapped_column(ForeignKey("vehicles.registration_number"), index=True)
     kind: Mapped[str] = mapped_column(String(24), index=True)
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    severity: Mapped[str] = mapped_column(String(8), default="NOTICE", server_default="NOTICE")
+    detail: Mapped[str | None] = mapped_column(String(120))
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    acknowledged_by: Mapped[str | None] = mapped_column(ForeignKey("users.username"))
+    acknowledgement_notes: Mapped[str | None] = mapped_column(String(500))
+
+
+class WatchlistEntry(Base):
+    __tablename__ = "watchlist"
+    __table_args__ = (CheckConstraint("level IN ('BLOCK', 'WATCH')", name="watchlist_level"),)
+    registration_number: Mapped[str] = mapped_column(ForeignKey("vehicles.registration_number"), primary_key=True)
+    level: Mapped[str] = mapped_column(String(8))
+    reason: Mapped[str] = mapped_column(String(120))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_by: Mapped[str] = mapped_column(ForeignKey("users.username"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class User(Base):

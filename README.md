@@ -49,6 +49,30 @@ The reference time in this demo exercises historical playback. For your own MP4,
 
 To follow one vehicle across **Gate IN**, **Yard Camera**, and **Gate OUT**, run the [three-camera replay](validation/README.md#three-camera-replay). The dashboard's **Vehicle tracking** page shows the latest confirmed camera, recent camera history, and the latest visit status.
 
+### Explore with demo data
+
+On a new, empty database, add a simulated week of traffic to try the dashboard without cameras:
+
+```powershell
+docker compose exec api python -m backend.demo
+```
+
+The command refuses to run once the database holds a camera or movement. Demo gates are named `demo_*` and have no evidence images. Use a separate database for real cameras.
+
+### Watchlist and alerts
+
+Operators can list a registration under **Watchlist** with a level, a reason, and an optional expiry. Each new movement is checked when it reaches the API:
+
+| Alert | Raised when | Severity |
+| --- | --- | --- |
+| Watchlist vehicle | A confirmed registration equals a listed one | Critical for **Block**, warning for **Watch** |
+| Possible watchlist vehicle | An unverified read matches, or a read differs only by characters OCR confuses, such as `0`/`O` and `8`/`B` | Warning |
+| Entered twice, or exited without an entry | The visit history does not add up | Notice |
+
+Critical alerts stay in a banner on every page until an operator acknowledges them with a note. Correcting a misread plate withdraws its alert. Acknowledgements remain when unrelated movements are corrected. Viewers see alerts without the watchlist reason or notes. The dashboard polls every five seconds and does not send messages, so someone must have it open. An alert does not open, close, or block a gate.
+
+Set `SITE_OVERSTAY_HOURS` to change when an open visit counts as an overstay (12 hours by default). Operators can export filtered **Movement history** as CSV, and administrators can read the **Audit log**, which records exports and failed sign-ins for existing accounts. Press **Ctrl+K** to search registrations and pages.
+
 ### Vehicle details and parking search
 
 Search a registration in **Vehicle tracking** to see the last confirmed camera, its configured area, entry and exit times, elapsed time on site, and past visits. An administrator can set a camera area under **Camera administration**.
@@ -154,6 +178,8 @@ For an existing Compose setup, set `ANPR_CAMERA_ENV_FILE=./.env` in your `.env` 
 **Sample replay** plays the [Supervisely highway sample](https://ecosystem.supervisely.com/projects/static-camera-vehicle-tracking-sample) with its published track IDs. Import the pinned archive with `python -m validation.supervisely_sample` from the repository root. The replay is available under **Sample replay** and uses camera ID `supervisely-highway`. The sample annotations appear on the recording. Live gate records come from the configured camera workers.
 
 Run one process per camera. Restart that process after changing camera settings. Acquisition uses FFmpeg timeouts, a bounded queue, and exponential reconnect backoff. The worker publishes its heartbeat and an authenticated, bounded-rate JPEG preview. On reconnect or stream timestamp discontinuity, it resets track and wire state. The report includes RTSP presentation timing when available, while event timestamps use UTC receipt time. Synchronize workers and cameras to the site clock. A worker falling behind may drop buffered frames, so benchmark the sampling interval against your site's traffic.
+
+Five failed sign-ins for a username from one address block that pair for up to five minutes. The count is held in the API process, so keep one API process or add a shared limit at the proxy. Behind a proxy all users can share one address, so repeated failures can also lock out that username's owner.
 
 Base deployment exposes the API and database to localhost. Use HTTPS through your reverse proxy for remote dashboard access. Keep the private snapshot and outbox directories accessible only to the worker and API service accounts. Schedule retention for images, live previews, and outbox receipts according to the site's policy.
 

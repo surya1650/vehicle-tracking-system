@@ -11,11 +11,11 @@ from zoneinfo import ZoneInfo
 
 from dotenv import dotenv_values
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, StringConstraints, TypeAdapter
-from sqlalchemy import or_, select
+from sqlalchemy import Select, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -23,25 +23,37 @@ from sqlalchemy.orm import Session
 from backend.auth import PASSWORDS, issue, signing_key, subject, unauthorized
 from backend.crossings import crossing_report, crossings_for_day, review_crossing, save_crossing
 from backend.database import make_sessions
-from backend.models import Alert, Camera, Event, Gate, Snapshot, User, Vehicle
+from backend.models import Camera, Event, Gate, Snapshot, User, Vehicle
+from backend.exports import movement_csv
 from backend.movements import audit, save_event, verify_event
 from backend.queries import camera_out, event_detail, events_out, profile_out, sessions_out, summary, vehicle_route
 from backend.sample_journey import JourneyCamera, journey_details, journey_file
 from backend.schemas import (
-    AlertOut, CameraIn, CameraOut, CrossingIn, CrossingOut, CrossingReview, DiscoveredCamera,
+    AcknowledgeIn, AlertOut, CameraIn, CameraOut, CrossingIn, CrossingOut, CrossingReview, DiscoveredCamera,
     EventDetail, EventDirection, EventIn, EventOut,
     Heartbeat, Identifier, Login, ParkingIn, Plate, RegistryCheckIn, SessionOut, SourceBinding, ToggleIn, Token,
     SOURCE_BINDING_PATTERN, VehicleProfileIn, VehicleProfileOut, VehicleRoute, VerifyIn,
+    WatchlistIn, WatchlistOut,
 )
 from backend.site_records import save_parking, save_profile
+from backend.throttle import SignInThrottle
+from backend.watchlist import acknowledge, alerts_out, entries_out, remove_entry, save_entry, screen_event
 
 logger = logging.getLogger("uvicorn.error")
+CONTENT_POLICY = "; ".join((
+    "default-src 'self'", "img-src 'self' blob: data:", "style-src 'self' 'unsafe-inline'",
+    "object-src 'none'", "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'",
+))
 
 
 def create_app() -> FastAPI:
     sessions = make_sessions()
     key = signing_key()
     zone = ZoneInfo(os.environ.get("SITE_TIMEZONE", "Asia/Kolkata"))
+    overstay = timedelta(hours=float(os.environ.get("SITE_OVERSTAY_HOURS", "12")))
+    if overstay <= timedelta(0):
+        raise RuntimeError("SITE_OVERSTAY_HOURS must be greater than zero.")
+    throttle = SignInThrottle()
     evidence = Path(os.environ.get("ANPR_EVIDENCE", "data/snapshots")).resolve()
     live = Path(os.environ.get("ANPR_LIVE", "data/live")).resolve()
     source_inventory = Path(os.environ.get("ANPR_CAMERA_SOURCES", "data/camera_sources")) / "bindings.json"
@@ -91,6 +103,8 @@ def create_app() -> FastAPI:
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "same-origin"
+        if request.scope["path"] != "/docs":  # The generated API docs load their viewer from a CDN.
+            response.headers["Content-Security-Policy"] = CONTENT_POLICY
         if request.scope["path"].startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
         route = request.scope.get("route")
@@ -116,11 +130,20 @@ def create_app() -> FastAPI:
         return {"status": "ok"}
 
     @app.post("/api/v1/auth/login", response_model=Token)
-    def login(body: Login, db: Db):
+    def login(body: Login, db: Db, request: Request):
+        attempt = (request.client.host if request.client else "", body.username)
+        wait = throttle.retry_after(attempt)
+        if wait:
+            raise HTTPException(429, "Too many failed sign-ins. Try again later.", headers={"Retry-After": str(wait)})
         user = db.get(User, body.username)
         ok = PASSWORDS.verify(body.password, user.password_hash if user else dummy_hash)
         if not user or not user.enabled or not ok:
+            throttle.fail(attempt)
+            if user:
+                audit(db, user.username, "sign_in_failed", client=attempt[0])
+                db.commit()
             raise unauthorized()
+        throttle.clear(attempt)
         audit(db, user.username, "sign_in")
         db.commit()
         return Token(access_token=issue(user.username, key, user.role), role=user.role, username=user.username)
@@ -256,6 +279,8 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/events", response_model=EventOut, status_code=201)
     def post_event(body: EventIn, db: Db, actor: Writer, response: Response):
         event, created = save_event(db, body, actor.username)
+        if created:
+            screen_event(db, event)
         db.commit()
         if not created:
             response.status_code = 200
@@ -264,6 +289,8 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/events/toggle", response_model=EventOut, status_code=201)
     def toggle(body: ToggleIn, db: Db, actor: Operator, response: Response):
         event, created = save_event(db, body, actor.username)
+        if created:
+            screen_event(db, event)
         db.commit()
         if not created:
             response.status_code = 200
@@ -272,17 +299,15 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/events/manual-verify", response_model=EventDetail)
     def manual_verify(body: VerifyIn, db: Db, actor: Operator):
         event = verify_event(db, body, actor.username)
+        screen_event(db, event)
         db.commit()
         return event_detail(db, event)
 
-    @app.get("/api/v1/events", response_model=list[EventOut])
-    @app.get("/api/v1/vehicles/history", response_model=list[EventOut])
-    def event_list(
-        db: Db, _user: Reader, plate: Annotated[str, Query(max_length=24)] = "",
+    def event_filter(
+        plate: Annotated[str, Query(max_length=24)] = "",
         gate: Identifier | None = None, camera: Identifier | None = None, direction: EventDirection | None = None,
         verification: Literal["AUTO", "PENDING", "VERIFIED"] | None = None,
         since: AwareDatetime | None = None, until: AwareDatetime | None = None,
-        limit: Limit = 50, offset: Offset = 0,
     ):
         if since and until and since >= until:
             raise HTTPException(422, "Start time must precede end time.")
@@ -301,8 +326,22 @@ def create_app() -> FastAPI:
             query = query.where(Event.timestamp >= since)
         if until:
             query = query.where(Event.timestamp < until)
-        query = query.order_by(Event.timestamp.desc(), Event.event_uuid).limit(limit).offset(offset)
-        return events_out(db, list(db.scalars(query)))
+        return query.order_by(Event.timestamp.desc(), Event.event_uuid)
+
+    EventQuery = Annotated[Select, Depends(event_filter)]
+
+    @app.get("/api/v1/events", response_model=list[EventOut])
+    @app.get("/api/v1/vehicles/history", response_model=list[EventOut])
+    def event_list(db: Db, _user: Reader, query: EventQuery, limit: Limit = 50, offset: Offset = 0):
+        return events_out(db, list(db.scalars(query.limit(limit).offset(offset))))
+
+    @app.get("/api/v1/events/export.csv")
+    def export_events(db: Db, actor: Operator, query: EventQuery, request: Request):
+        audit(db, actor.username, "movements_exported", filters=dict(request.query_params))
+        db.commit()
+        name = f"movements-{datetime.now(zone):%Y%m%d-%H%M%S}.csv"
+        return StreamingResponse(movement_csv(sessions, query, zone), media_type="text/csv; charset=utf-8",
+                                 headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
     @app.get("/api/v1/events/{event_id}", response_model=EventDetail)
     def get_event(event_id: UUID, db: Db, _user: Reader):
@@ -372,7 +411,7 @@ def create_app() -> FastAPI:
         report_day = day or datetime.now(zone).date()
         if report_day < date.min + timedelta(days=6) or report_day == date.max:
             raise HTTPException(422, "Choose a date with a complete seven-day reporting window.")
-        return summary(db, report_day, zone)
+        return summary(db, report_day, zone, overstay)
 
     @app.post("/api/v1/crossings", response_model=CrossingOut, status_code=201)
     def post_crossing(body: CrossingIn, db: Db, _user: Writer, response: Response):
@@ -400,9 +439,30 @@ def create_app() -> FastAPI:
         db.commit()
 
     @app.get("/api/v1/alerts", response_model=list[AlertOut])
-    def alerts(db: Db, _user: Reader, limit: Limit = 50, offset: Offset = 0):
-        return list(db.scalars(select(Alert).order_by(Alert.timestamp.desc(), Alert.id)
-                               .limit(limit).offset(offset)))
+    def alerts(db: Db, user: Reader, status: Literal["open", "acknowledged"] | None = None,
+               severity: Literal["CRITICAL", "WARNING", "NOTICE"] | None = None,
+               limit: Limit = 50, offset: Offset = 0):
+        return alerts_out(db, status, severity, limit, offset, user.role != "VIEWER")
+
+    @app.post("/api/v1/alerts/{alert_id}/acknowledge", response_model=AlertOut)
+    def acknowledge_alert(alert_id: UUID, body: AcknowledgeIn, db: Db, actor: Operator):
+        acknowledge(db, alert_id, body.notes, actor.username)
+        db.commit()
+        return alerts_out(db, None, None, 1, 0, True, alert_id)[0]
+
+    @app.get("/api/v1/watchlist", response_model=list[WatchlistOut])
+    def watchlist(db: Db, _user: Operator, limit: Limit = 50, offset: Offset = 0):
+        return entries_out(db, limit, offset)
+
+    @app.put("/api/v1/watchlist/{plate_number}", status_code=204)
+    def put_watchlist(plate_number: Plate, body: WatchlistIn, db: Db, actor: Operator):
+        save_entry(db, plate_number, body, actor.username)
+        db.commit()
+
+    @app.delete("/api/v1/watchlist/{plate_number}", status_code=204)
+    def delete_watchlist(plate_number: Plate, db: Db, actor: Operator):
+        remove_entry(db, plate_number, actor.username)
+        db.commit()
 
     @app.get("/api/v1/audit")
     def audit_records(db: Db, _user: Admin, limit: Limit = 50, offset: Offset = 0):

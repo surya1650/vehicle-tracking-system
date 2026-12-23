@@ -568,3 +568,148 @@ def test_retention_keeps_the_event_ledger(api, monkeypatch):
     result = client.get(f"/api/v1/events/{item['event_uuid']}", headers=headers["viewer"])
     assert result.status_code == 200
     assert result.json()["event_uuid"] == item["event_uuid"] and result.json()["evidence"] == []
+
+
+def alerts_for(client, auth, plate, **params):
+    rows = client.get("/api/v1/alerts", params={"limit": 200, **params}, headers=auth).json()
+    return [row for row in rows if row["registration_number"] == plate]
+
+
+def test_watchlist_hits_possible_matches_and_corrections(api):
+    client, headers, camera, _ = api
+    auth, viewer = headers["admin"], headers["viewer"]
+    unique = token_hex(5).upper().replace("B", "A").replace("D", "A")
+    listed, lookalike = f"KA{unique}O", f"KA{unique}0"
+    url = f"/api/v1/watchlist/{listed}"
+    entry = {"level": "BLOCK", "reason": "Reported stolen"}
+    assert client.put(url, json=entry, headers=viewer).status_code == 403
+    assert client.get("/api/v1/watchlist", headers=viewer).status_code == 403
+    assert client.put(url, json={**entry, "expires_at": "2020-01-01T00:00:00Z"}, headers=auth).status_code == 422
+    assert client.put(url, json=entry, headers=auth).status_code == 204
+
+    confirmed = event(camera, listed)
+    assert client.post("/api/v1/events", json=confirmed, headers=auth).status_code == 201
+    assert client.post("/api/v1/events", json=confirmed, headers=auth).status_code == 200
+    hits = alerts_for(client, auth, listed, status="open")
+    assert [(row["kind"], row["severity"], row["detail"], row["gate_id"]) for row in hits] == [
+        ("WATCHLIST_HIT", "CRITICAL", "Reported stolen", camera["gate_id"]),
+    ]
+    assert alerts_for(client, viewer, listed)[0]["detail"] is None
+    saved = next(row for row in client.get("/api/v1/watchlist?limit=200", headers=auth).json()
+                 if row["registration_number"] == listed)
+    assert saved["active"] and saved["inside"]
+
+    pending = event(camera, lookalike, "OUT", seconds=60, status="PENDING")
+    assert client.post("/api/v1/events", json=pending, headers=auth).status_code == 201
+    possible = next(row for row in alerts_for(client, auth, listed) if row["event_uuid"] == pending["event_uuid"])
+    assert (possible["kind"], possible["severity"]) == ("WATCHLIST_POSSIBLE", "WARNING")
+    ack = f"/api/v1/alerts/{possible['id']}/acknowledge"
+    assert client.post(ack, json={"notes": "Checking"}, headers=auth).status_code == 200
+
+    def verify(plate):
+        result = client.post("/api/v1/events/manual-verify", headers=auth,
+                             json={"event_uuid": pending["event_uuid"], "plate_number": plate})
+        assert result.status_code == 200, result.text
+        return [row for row in alerts_for(client, auth, listed) if row["event_uuid"] == pending["event_uuid"]]
+
+    promoted = verify(listed)
+    assert [row["kind"] for row in promoted] == ["WATCHLIST_HIT"] and promoted[0]["acknowledged_at"] is None
+    assert verify(lookalike) == []
+
+    assert client.delete(url, headers=auth).status_code == 204
+    assert client.delete(url, headers=auth).status_code == 404
+    assert len(alerts_for(client, auth, listed)) == 1
+    assert client.post("/api/v1/events", json=event(camera, listed, "OUT", seconds=90), headers=auth).status_code == 201
+    assert len(alerts_for(client, auth, listed)) == 1
+
+
+def test_expired_watchlist_entry_covers_only_events_before_expiry(api):
+    client, headers, camera, _ = api
+    auth = headers["admin"]
+    plate = "GJ" + token_hex(6).upper()
+    expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    assert client.put(f"/api/v1/watchlist/{plate}", headers=auth, json={
+        "level": "WATCH", "reason": "Visitor follow-up", "expires_at": expiry.isoformat()}).status_code == 204
+    for offset in (-60, 60):
+        body = {**event(camera, plate), "timestamp": (expiry + timedelta(seconds=offset)).isoformat()}
+        assert client.post("/api/v1/events", json=body, headers=auth).status_code == 201
+    hits = [row for row in alerts_for(client, auth, plate) if row["kind"].startswith("WATCHLIST")]
+    assert len(hits) == 1 and hits[0]["severity"] == "WARNING"
+
+
+def test_acknowledgement_survives_history_rebuild(api):
+    client, headers, camera, _ = api
+    auth = headers["admin"]
+    plate = "RJ" + token_hex(6).upper()
+    exit_event = event(camera, plate, "OUT", seconds=100)
+    assert client.post("/api/v1/events", json=exit_event, headers=auth).status_code == 201
+    alert = alerts_for(client, auth, plate)[0]
+    url = f"/api/v1/alerts/{alert['id']}/acknowledge"
+    assert client.post(url, json={"notes": "Checked"}, headers=headers["viewer"]).status_code == 403
+    assert client.post(url, json={"notes": "  "}, headers=auth).status_code == 422
+    assert client.post(url, json={"notes": "Entered before go-live"}, headers=auth).status_code == 200
+    assert client.post(url, json={"notes": "Again"}, headers=auth).status_code == 409
+    assert client.post("/api/v1/events", json=event(camera, plate, seconds=200), headers=auth).status_code == 201
+    kept = alerts_for(client, auth, plate, status="acknowledged")
+    assert [row["acknowledgement_notes"] for row in kept] == ["Entered before go-live"]
+    # A late entry resolves the exception, so the alert is withdrawn.
+    assert client.post("/api/v1/events", json=event(camera, plate, seconds=10), headers=auth).status_code == 201
+    assert alerts_for(client, auth, plate) == []
+    assert client.post(url, json={"notes": "Late"}, headers=auth).status_code == 404
+
+
+def test_repeated_failed_sign_ins_are_throttled_and_audited(api):
+    client, headers, _, _ = api
+    username = next(row["actor"] for row in client.get("/api/v1/audit", headers=headers["admin"]).json()
+                    if row["action"] == "sign_in" and row["actor"].startswith("viewer_"))
+    bad = {"username": username, "password": "wrong"}
+    codes = [client.post("/api/v1/auth/login", json=bad).status_code for _ in range(6)]
+    assert codes == [401] * 5 + [429]
+    assert int(client.post("/api/v1/auth/login", json=bad).headers["Retry-After"]) > 0
+    assert client.post("/api/v1/auth/login", json={**bad, "username": "someone_else"}).status_code == 401
+    failures = [row for row in client.get("/api/v1/audit", headers=headers["admin"]).json()
+                if row["action"] == "sign_in_failed" and row["actor"] == username]
+    assert len(failures) == 5
+
+
+def test_movement_export_applies_filters_and_escapes_formulas(api):
+    import csv
+
+    client, headers, camera, _ = api
+    auth = headers["admin"]
+    first = event(camera, "HR" + token_hex(6).upper(), reason="=HYPERLINK(1)")
+    second = event(camera, "HR" + token_hex(6).upper(), "OUT", seconds=5)
+    for body in (first, second):
+        assert client.post("/api/v1/events", json=body, headers=auth).status_code == 201
+    url = "/api/v1/events/export.csv"
+    params = {"gate": camera["gate_id"], "direction": "IN"}
+    assert client.get(url, params=params, headers=headers["viewer"]).status_code == 403
+    result = client.get(url, params=params, headers=auth)
+    assert result.status_code == 200 and "attachment" in result.headers["content-disposition"]
+    rows = list(csv.DictReader(result.text.splitlines()))
+    assert [row["event_uuid"] for row in rows] == [first["event_uuid"]]
+    assert rows[0]["reason"] == "'=HYPERLINK(1)" and rows[0]["timestamp"] == "2026-03-12T05:30:00+05:30"
+
+
+def test_security_policy_and_summary_totals(api):
+    client, headers, camera, _ = api
+    auth = headers["admin"]
+    before = client.get("/api/v1/dashboard/summary", headers=auth).json()
+    assert client.post("/api/v1/events", json=event(camera, "PB" + token_hex(6).upper()), headers=auth).status_code == 201
+    response = client.get("/api/v1/dashboard/summary", headers=auth)
+    assert "frame-ancestors 'none'" in response.headers["Content-Security-Policy"]
+    assert response.json()["overstays"] == before["overstays"] + 1
+
+
+@pytest.mark.parametrize("misread,correct", [("AA", "ZZ"), ("ZZ", "AA")])
+def test_correction_moves_visit_in_either_plate_order(api, misread, correct):
+    client, headers, camera, _ = api
+    auth = headers["admin"]
+    suffix = token_hex(6).upper()
+    entry = event(camera, misread + suffix)
+    assert client.post("/api/v1/events", json=entry, headers=auth).status_code == 201
+    result = client.post("/api/v1/events/manual-verify", headers=auth,
+                         json={"event_uuid": entry["event_uuid"], "plate_number": correct + suffix})
+    assert result.status_code == 200, result.text
+    visits = lambda plate: client.get(f"/api/v1/vehicles/{plate + suffix}/visits", headers=auth).json()
+    assert visits(misread) == [] and len(visits(correct)) == 1

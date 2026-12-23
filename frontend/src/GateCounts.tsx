@@ -2,7 +2,7 @@ import { ArrowDownLeft, ArrowUpRight } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { number, percent, request, useResource, type Crossing, type CrossingDirection, type GateCountReport } from "./api";
 import { Badge, Dialog, Empty, ErrorNote, Pager } from "./components";
-import { MovementChart } from "./Overview";
+import { MovementChart } from "./MovementChart";
 
 const pageSize = 30;
 const types = ["car", "motorcycle", "bus", "truck", "unknown"];
@@ -98,7 +98,6 @@ export function GateCounts({ token, revision, refresh, operator, selectEvent }: 
       <div className="overview-grid">
         <section className="card chart-card"><div className="section-heading"><h2>Crossings by hour</h2></div>
           <MovementChart points={data.hourly} daily={false} />
-          <div className="legend"><span><i className="entry" />Entries</span><span><i className="exit" />Exits</span></div>
         </section>
         <section className="card gate-category-card"><div className="section-heading"><h2>Vehicle types</h2></div>
           <div className="table-wrap"><table><thead><tr><th>Type</th><th>Entered</th><th>Exited</th></tr></thead>
